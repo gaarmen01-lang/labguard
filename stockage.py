@@ -5,13 +5,24 @@
 - En local : le dossier ./uploads (ignoré par Git).
 - Sur Vercel sans Blob : aucun stockage (le disque de Vercel est en lecture seule
   et effacé à chaque redémarrage), l'ajout de documents est alors désactivé.
+
+À côté des PDF, un fichier _index.json garde le texte déjà extrait de chaque PDF.
+Au démarrage, le site lit ce seul fichier au lieu de relire tous les PDF, et il
+vérifie les changements avec une simple lecture de ses métadonnées. Cela reste
+largement dans les quotas gratuits de Vercel Blob (plan Hobby).
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 PREFIXE = "documents/"
+INDEX = "_index.json"
+
+
+def _etag(e: str | None) -> str | None:
+    return e.strip().removeprefix("W/").strip('"') if e else e
 
 
 class StockageLocal:
@@ -20,14 +31,22 @@ class StockageLocal:
     def __init__(self, dossier: Path):
         self.dossier = dossier
 
-    def lister(self) -> list[dict]:
+    def fichiers(self) -> list[dict]:
         if not self.dossier.is_dir():
             return []
         return [{"nom": f.name, "taille": f.stat().st_size, "date": f.stat().st_mtime}
                 for f in sorted(self.dossier.glob("*.pdf"))]
 
-    def signature(self) -> str:
-        return "|".join(f"{d['nom']}:{d['taille']}:{d['date']}" for d in self.lister())
+    def version(self) -> str | None:
+        f = self.dossier / INDEX
+        return f"{f.stat().st_mtime_ns}:{f.stat().st_size}" if f.is_file() else None
+
+    def lire_index(self) -> tuple[dict, str | None]:
+        return json.loads((self.dossier / INDEX).read_text("utf-8")), self.version()
+
+    def ecrire_index(self, contenu: dict) -> None:
+        self.dossier.mkdir(parents=True, exist_ok=True)
+        (self.dossier / INDEX).write_text(json.dumps(contenu, ensure_ascii=False), "utf-8")
 
     def lire(self, nom: str) -> bytes:
         return (self.dossier / nom).read_bytes()
@@ -45,18 +64,28 @@ class StockageBlob:
 
     def __init__(self):
         from vercel.blob import sync as blob  # dépendance : vercel-blob
-        self.blob = blob
+        from vercel.blob.errors import BlobNotFoundError
+        self.blob, self.absent = blob, BlobNotFoundError
 
-    def _entrees(self):
-        return list(self.blob.query_blobs(prefix=PREFIXE))
+    def fichiers(self) -> list[dict]:
+        # « list » compte comme opération avancée : appelé seulement après un ajout ou une suppression
+        return [{"nom": e.pathname[len(PREFIXE):], "taille": e.size, "date": e.uploaded_at.timestamp()}
+                for e in self.blob.query_blobs(prefix=PREFIXE) if e.pathname.lower().endswith(".pdf")]
 
-    def lister(self) -> list[dict]:
-        return [{"nom": e.pathname[len(PREFIXE):], "taille": e.size,
-                 "date": e.uploaded_at.timestamp(), "etag": e.etag}
-                for e in self._entrees() if e.pathname.lower().endswith(".pdf")]
+    def version(self) -> str | None:
+        try:
+            return _etag(self.blob.head_blob(PREFIXE + INDEX).etag)
+        except self.absent:
+            return None
 
-    def signature(self) -> str:
-        return "|".join(f"{d['nom']}:{d['etag']}" for d in self.lister())
+    def lire_index(self) -> tuple[dict, str | None]:
+        r = self.blob.get_blob(PREFIXE + INDEX, access="private")
+        return json.loads(r.body), _etag(r.metadata.etag)
+
+    def ecrire_index(self, contenu: dict) -> None:
+        self.blob.put_blob(PREFIXE + INDEX, json.dumps(contenu, ensure_ascii=False).encode(),
+                           access="private", content_type="application/json",
+                           allow_overwrite=True, cache_control_max_age=60)
 
     def lire(self, nom: str) -> bytes:
         return self.blob.get_blob(PREFIXE + nom, access="private").body

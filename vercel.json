@@ -3,6 +3,9 @@
   "framework": null,
   "buildCommand": null,
   "outputDirectory": null,
+  "regions": [
+    "fra1"
+  ],
   "rewrites": [
     {
       "source": "/(.*)",

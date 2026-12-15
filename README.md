@@ -43,6 +43,13 @@ Variables à définir dans Vercel (Settings → Environment Variables), puis red
 | `ANTHROPIC_API_KEY` | Optionnelle : active le mode Claude. |
 
 En local, les documents ajoutés vont dans le dossier `uploads/`.
+
+À côté des PDF, `_index.json` garde le texte déjà extrait. Une nouvelle instance du site lit ce seul
+fichier au démarrage, puis vérifie toutes les 5 minutes s'il a changé (lecture des métadonnées).
+Un document ajouté est donc visible tout de suite sur l'instance qui l'a reçu, et en 5 minutes au plus
+sur les autres. Coût Vercel Blob : environ 3 opérations « avancées » par ajout (2 000 gratuites par mois
+en Hobby), et 1 opération « simple » par vérification (10 000 gratuites par mois).
+Fonctions et stockage sont à Francfort (`fra1`).
 Sécurité : session admin par cookie signé (8 h, HttpOnly, SameSite=Strict), 5 essais de mot de passe
 par 10 minutes et par adresse IP, en-tête `X-Labguard` exigé sur les actions admin.
 

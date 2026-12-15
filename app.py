@@ -16,19 +16,20 @@ import os
 import re
 import threading
 import time
+from dataclasses import asdict
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import stockage
-from rag import Index, claude_disponible, lire_pdf, repondre
+from rag import Index, Passage, claude_disponible, lire_pdf, repondre
 
 RACINE = Path(__file__).parent
 EXEMPLES = RACINE / "docs"          # 10 documents fictifs livrés avec le code
 TAILLE_MAX = 4 * 1024 * 1024        # Vercel refuse les requêtes de plus de 4,5 Mo
 DUREE_SESSION = 8 * 3600            # une connexion admin dure 8 heures
-VERIF_STOCKAGE = 30                 # secondes entre deux vérifications du stockage
+VERIF_STOCKAGE = 300                # secondes entre deux vérifications du stockage
 
 
 # --------------------------------------------------------------------------
@@ -41,42 +42,79 @@ class Bibliotheque:
         self.exemples = {}
         for pdf in sorted(EXEMPLES.glob("*.pdf")):
             self.exemples[pdf.stem] = lire_pdf(pdf)
-        self.ajoutes: dict[str, list] = {}
+        self.ajoutes: dict[str, list[Passage]] = {}
         self.infos_ajoutes: dict[str, dict] = {}
-        self.signature = None
-        self.derniere_verif = 0.0
+        self.version = None
+        self.prochaine_verif = 0.0
         self.erreur_stockage = None
         self.index = Index([p for ps in self.exemples.values() for p in ps])
         self.actualiser(force=True)
 
+    def _appliquer(self, docs: dict) -> None:
+        ajoutes, infos = {}, {}
+        for nom, d in docs.items():
+            code = Path(nom).stem
+            if code in self.exemples:
+                continue
+            ajoutes[code] = [Passage(**p) for p in d.get("passages", [])]
+            infos[code] = {"nom": nom, "taille": d.get("taille"), "date": d.get("date")}
+        self.ajoutes, self.infos_ajoutes = ajoutes, infos
+        self.index = Index([p for ps in [*self.exemples.values(), *ajoutes.values()] for p in ps])
+
+    def _reconstruire(self) -> None:
+        """Refait _index.json à partir des PDF présents (après un ajout ou une suppression)."""
+        connus = {i["nom"]: (i, self.ajoutes.get(c, [])) for c, i in self.infos_ajoutes.items()}
+        docs = {}
+        for f in self.stock.fichiers():
+            code = Path(f["nom"]).stem
+            if code in self.exemples:
+                continue
+            info, passages = connus.get(f["nom"], (None, None))
+            if info is None or info.get("taille") != f["taille"]:
+                try:
+                    passages = lire_pdf(self.stock.lire(f["nom"]), code)
+                except Exception:
+                    passages = []
+            docs[f["nom"]] = {"taille": f["taille"], "date": f["date"],
+                              "passages": [asdict(p) for p in passages]}
+        self.stock.ecrire_index({"format": 1, "documents": docs})
+        self._appliquer(docs)
+        self.version = self.stock.version()
+
     def actualiser(self, force: bool = False) -> Index:
-        """Relit le stockage si un document a été ajouté ou supprimé (même par une autre instance)."""
-        if self.stock is None or (not force and time.time() - self.derniere_verif < VERIF_STOCKAGE):
+        """Recharge les documents ajoutés si _index.json a changé (même depuis une autre instance)."""
+        if self.stock is None or (not force and time.time() < self.prochaine_verif):
             return self.index
         with self.verrou:
-            self.derniere_verif = time.time()
+            self.prochaine_verif = time.time() + VERIF_STOCKAGE
             try:
-                sig = self.stock.signature()
-                if sig == self.signature and not force:
-                    return self.index
-                fichiers = self.stock.lister()
-                ajoutes, infos = {}, {}
-                for f in fichiers:
-                    code = Path(f["nom"]).stem
-                    if code in self.exemples:
-                        continue
-                    try:
-                        ajoutes[code] = (self.ajoutes.get(code) if self.infos_ajoutes.get(code, {}).get("taille") == f["taille"]
-                                         else None) or lire_pdf(self.stock.lire(f["nom"]), code)
-                    except Exception:
-                        ajoutes[code] = []
-                    infos[code] = f
-                self.ajoutes, self.infos_ajoutes, self.signature = ajoutes, infos, sig
+                v = self.stock.version()
+                if v is None:
+                    self._reconstruire()
+                elif v != self.version:
+                    contenu, v_lu = self.stock.lire_index()
+                    self._appliquer(contenu.get("documents", {}))
+                    if v_lu is None or v_lu == v:
+                        self.version = v
+                    else:  # copie en cache pas encore à jour : on relira dans une minute
+                        self.prochaine_verif = time.time() + 60
                 self.erreur_stockage = None
-                self.index = Index([p for ps in [*self.exemples.values(), *ajoutes.values()] for p in ps])
             except Exception as e:  # stockage injoignable : on garde l'index précédent
-                self.erreur_stockage = f"{type(e).__name__}"
+                self.erreur_stockage = type(e).__name__
         return self.index
+
+    def ajouter(self, nom: str, data: bytes, passages: list[Passage]) -> None:
+        with self.verrou:
+            self.stock.ecrire(nom, data)
+            code = Path(nom).stem
+            self.infos_ajoutes[code] = {"nom": nom, "taille": len(data), "date": time.time()}
+            self.ajoutes[code] = passages
+            self._reconstruire()
+
+    def supprimer(self, code: str) -> None:
+        with self.verrou:
+            self.stock.supprimer(self.infos_ajoutes[code]["nom"])
+            self._reconstruire()
 
     def liste(self) -> list[dict]:
         docs = []
@@ -263,6 +301,7 @@ class Handler(BaseHTTPRequestHandler):
             if not nom:
                 return self._json({"erreur": "Nom de fichier invalide : il doit se terminer par .pdf."}, 400)
             code = nom[:-4]
+            BIB.actualiser(force=True)
             if code in BIB.exemples or code in BIB.ajoutes:
                 return self._json({"erreur": f"Un document « {code} » existe déjà. Supprime-le d'abord ou renomme le fichier."}, 409)
             data = self._corps(TAILLE_MAX)
@@ -277,10 +316,9 @@ class Handler(BaseHTTPRequestHandler):
             if not passages:
                 return self._json({"erreur": "Aucun texte trouvé : PDF scanné (image) non pris en charge."}, 400)
             try:
-                BIB.stock.ecrire(nom, data)
+                BIB.ajouter(nom, data, passages)
             except Exception as e:
                 return self._json({"erreur": f"Échec de l'enregistrement ({type(e).__name__})."}, 502)
-            BIB.actualiser(force=True)
             return self._json({"ok": True, "code": code, "sections": len(passages)})
 
         return self._json({"erreur": "introuvable"}, 404)
@@ -299,10 +337,9 @@ class Handler(BaseHTTPRequestHandler):
         if not info or BIB.stock is None:
             return self._json({"erreur": "Document introuvable."}, 404)
         try:
-            BIB.stock.supprimer(info["nom"])
+            BIB.supprimer(code)
         except Exception as e:
             return self._json({"erreur": f"Échec de la suppression ({type(e).__name__})."}, 502)
-        BIB.actualiser(force=True)
         return self._json({"ok": True})
 
     def log_message(self, fmt, *args):
