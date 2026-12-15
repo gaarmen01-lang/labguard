@@ -1,0 +1,57 @@
+# Labguard – prototype de chatbot pré-analytique
+
+Chatbot web qui répond aux questions du personnel du laboratoire (conformité d'un tube,
+délai d'ajout d'une analyse, transport…) **uniquement à partir des documents du labo**,
+en citant le document, la page et la section. Si l'information n'y est pas, il répond
+clairement : « Je ne trouve pas l'information dans les documents du laboratoire. »
+
+> ⚠️ Les 10 PDF du dossier `docs/` sont **fictifs** (valeurs inventées). Ne pas les utiliser en pratique.
+
+## Lancer (Windows, Mac ou Linux, Python 3.10+)
+
+```bash
+pip install -r requirements.txt
+python app.py
+```
+Puis ouvrir http://localhost:8000
+
+## En ligne (Vercel)
+
+Le dépôt se déploie tel quel sur Vercel : `api/index.py` réutilise le serveur de `app.py`
+comme fonction Python, et `vercel.json` y envoie toutes les adresses.
+
+- Sans variable d'environnement, le site tourne en **mode hors ligne** : aucun appel à une IA, aucun coût.
+- Pour activer le mode Claude, ajouter `ANTHROPIC_API_KEY` dans les variables du projet Vercel, puis redéployer.
+  ⚠️ Le site est public : n'importe qui pourrait alors poser des questions sur ton compte.
+  Avant d'ajouter une clé, activer une protection d'accès (Vercel Authentication ou mot de passe)
+  et fixer une limite de dépense chez Anthropic.
+
+## Deux modes
+
+| Mode | Quand | Ce qu'il fait |
+|---|---|---|
+| **Hors ligne** (par défaut) | aucune clé API | Retrouve les phrases pertinentes des documents et les affiche telles quelles avec leur source. Gratuit, rien ne sort de l'ordinateur. Ne raisonne pas. |
+| **Claude** (recommandé) | clé API Anthropic configurée | Claude lit les passages trouvés et rédige une réponse courte avec un verdict en couleur (Conforme, Non conforme, Ajout possible, Ajout refusé, Autorisé, Interdit, À vérifier, Information absente) et des citations [1], [2]. Il ne peut utiliser que ces passages. |
+
+Activer le mode Claude : `ant auth login` (ou définir `ANTHROPIC_API_KEY`), puis relancer `python app.py`.
+Forcer le mode hors ligne : `LABGUARD_OFFLINE=1 python app.py`.
+En mode Claude, la question et les passages trouvés sont envoyés à l'API Anthropic : à valider avec le labo avant d'y mettre de vrais documents.
+
+## Fichiers
+- `generate_docs.py` : crée les 10 PDF fictifs dans `docs/` (déjà générés ; nécessite `pip install -r requirements-dev.txt`).
+- `api/index.py`, `vercel.json` : déploiement Vercel.
+- `rag.py` : lecture des PDF, découpage par section, recherche (BM25), réponse.
+- `app.py` : petit serveur web (bibliothèque standard Python).
+- `static/index.html` : interface (thème sombre) : chat à gauche, et à droite la page du document
+  source avec le passage surligné. Cliquer sur une réponse ou sur un numéro [1], [2] change la source affichée.
+- `designs/` : les 3 maquettes proposées (le design 3 a été retenu).
+- `test_questions.py` : 12 questions de test (dont 4 sans réponse dans les documents).
+
+## Ajouter ses propres documents
+Déposer des PDF dans `docs/` et relancer. Le découpage suppose des titres de section
+numérotés (« 1. Objet », « 2. Tubes… »). Les PDF scannés (images) ne sont pas lus.
+
+## Limites connues du mode hors ligne
+- Il ne fait pas de déduction : « tube rempli à moitié » ne sera pas rapproché de « au moins 90 % ».
+- Un mot présent dans un autre contexte peut produire des extraits hors sujet
+  (ex. « lithium » trouvé dans « héparine de lithium »). Les extraits sont affichés bruts, à lire.

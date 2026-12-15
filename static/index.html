@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Labguard – Assistant pré-analytique</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#0f141a; --panel:#151c24; --panel2:#1b242e; --line:#26313d; --ink:#e3e9ef; --muted:#8695a5;
+          --accent:#4fc1b6; --red:#ff7b6e; --green:#6fd39b; --amber:#f2b55c; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; font:14.5px/1.55 "IBM Plex Sans", system-ui, sans-serif; color:var(--ink); background:var(--bg);
+         display:flex; flex-direction:column; }
+  .mono { font-family:"IBM Plex Mono", ui-monospace, monospace; }
+  header { display:flex; align-items:center; gap:14px; padding:12px 22px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header b { font-size:16px; letter-spacing:.02em; } header b span { color:var(--accent); }
+  .tag { font-size:11.5px; color:var(--amber); border:1px solid #4a3a1f; border-radius:5px; padding:2px 7px; }
+  .st { margin-left:auto; font-size:12px; color:var(--muted); }
+  .st i { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--green); margin-right:6px; }
+  .st em { font-style:normal; color:var(--ink); border:1px solid var(--line); border-radius:5px; padding:1px 7px; margin-left:10px; }
+
+  .wrap { flex:1; display:grid; grid-template-columns:minmax(0,1fr) 470px; min-height:0; }
+  .chatcol { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
+  #chat { flex:1; overflow-y:auto; padding:20px 26px; display:flex; flex-direction:column; gap:14px; }
+  .q { color:var(--muted); font-size:13.5px; } .q::before { content:"› "; color:var(--accent); }
+  .a { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 15px; cursor:pointer; transition:border-color .15s; }
+  .a:hover { border-color:#3a4a5a; }
+  .a.sel { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) inset; }
+  .a.nosrc { cursor:default; }
+  .verdict { display:inline-flex; align-items:center; gap:7px; font-weight:600; font-size:12.5px; letter-spacing:.06em; text-transform:uppercase; margin-bottom:5px; }
+  .verdict::before { content:""; width:8px; height:8px; border-radius:2px; background:currentColor; }
+  .r { color:var(--red); } .g { color:var(--green); } .y { color:var(--amber); } .n { color:var(--accent); }
+  .a p { margin:0 0 3px; }
+  .cite { color:var(--accent); font-size:12px; border:1px solid #2b4a4a; border-radius:4px; padding:0 5px; margin-left:3px; cursor:pointer; background:none; font-family:"IBM Plex Mono", monospace; }
+  .cite:hover { background:#1d3534; }
+  .meta { font-size:11.5px; color:var(--muted); margin-top:6px; }
+  .loading { color:var(--muted); font-size:13px; }
+  .loading::after { content:"…"; animation:blink 1s infinite; } @keyframes blink { 50% { opacity:.2; } }
+
+  .intro { color:var(--muted); font-size:13.5px; }
+  .examples { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .examples button { font:inherit; font-size:13px; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:999px; padding:5px 12px; cursor:pointer; }
+  .examples button:hover { border-color:var(--accent); }
+
+  form { padding:14px 26px 18px; }
+  .input { display:flex; gap:10px; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:6px 6px 6px 14px; align-items:center; }
+  .input:focus-within { border-color:var(--accent); }
+  .input input { flex:1; background:transparent; border:0; outline:0; color:var(--ink); font:inherit; padding:6px 0; }
+  .input input::placeholder { color:var(--muted); }
+  .input button { background:var(--accent); color:#0b1a19; border:0; border-radius:7px; padding:7px 14px; font:inherit; font-weight:600; cursor:pointer; }
+  .input button[disabled] { opacity:.5; cursor:wait; }
+
+  aside { background:var(--panel2); padding:18px 20px; display:flex; flex-direction:column; gap:10px; min-height:0; }
+  aside h3 { margin:0; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); font-weight:500; }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; }
+  .tabs button { font-family:"IBM Plex Mono", monospace; font-size:12px; padding:4px 9px; border-radius:6px; border:1px solid var(--line); color:var(--muted); background:none; cursor:pointer; }
+  .tabs button.on { color:var(--ink); background:var(--panel); border-color:var(--accent); }
+  .page { position:relative; background:#f7f5f0; color:#222; border-radius:6px; padding:20px 22px; font-size:12.5px; line-height:1.55; flex:1; overflow-y:auto; box-shadow:0 8px 30px rgba(0,0,0,.35); }
+  .page .w { color:#c0392b; font-size:10px; } .page h4 { margin:8px 0 4px; font-size:15px; } .page h5 { margin:12px 0 3px; font-size:13px; }
+  .page p { margin:0 0 5px; } mark { background:#ffe48a; padding:1px 2px; border-radius:2px; }
+  .page .cible { scroll-margin-top:12px; }
+  .vide { color:var(--muted); font-size:13.5px; margin:auto; text-align:center; max-width:280px; }
+  .pdf { font-size:12px; color:var(--muted); } .pdf a { color:var(--accent); text-decoration:none; }
+
+  @media (max-width: 900px) {
+    .wrap { grid-template-columns:1fr; grid-template-rows:minmax(0,1fr) 45vh; }
+    .chatcol { border-right:0; border-bottom:1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <b>LAB<span>GUARD</span></b><span class="tag">DOCUMENTS FICTIFS</span>
+  <span class="st"><i></i><span id="stats">…</span><em id="mode">…</em></span>
+</header>
+<div class="wrap">
+  <div class="chatcol">
+    <div id="chat">
+      <div class="intro" id="intro">
+        Pose une question sur un tube, un délai, un transport ou l'ajout d'une analyse. Je réponds uniquement à partir des documents du laboratoire, avec la source. Si l'information n'y est pas, je le dis.
+        <div class="examples" id="ex"></div>
+      </div>
+    </div>
+    <form id="f">
+      <div class="input">
+        <input id="q" autocomplete="off" placeholder="Pose ta question…" aria-label="Question">
+        <button type="submit" id="go">Envoyer</button>
+      </div>
+    </form>
+  </div>
+  <aside id="panel">
+    <h3>Source de la réponse sélectionnée</h3>
+    <div class="vide" id="vide">Clique sur une réponse ou sur un numéro de source pour voir le passage du document.</div>
+    <div class="tabs" id="tabs" hidden></div>
+    <div class="page" id="page" hidden></div>
+    <div class="pdf" id="pdf" hidden></div>
+  </aside>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+const EX = [
+  "Une analyse biomoléculaire sur tube hépariné, c'est conforme ?",
+  "Peut-on encore ajouter une ferritine sur une prise de sang de 4 jours ?",
+  "Peut-on ajouter un potassium sur un prélèvement de 4 jours ?",
+  "Peut-on envoyer un gaz du sang par pneumatique ?",
+  "Peut-on ajouter une procalcitonine après 4 jours ?",
+];
+const docCache = {};
+let selCard = null;
+
+// Texte de réponse -> paragraphes avec pastilles [n] cliquables
+function rendreTexte(texte, card) {
+  const frag = document.createDocumentFragment();
+  texte.split("\n").filter(l => l.trim()).forEach(ligne => {
+    const p = el("p");
+    ligne.split(/(\[\d+\])/).forEach(part => {
+      const m = part.match(/^\[(\d+)\]$/);
+      if (m) {
+        const b = el("button", "cite", m[1]); b.type = "button";
+        b.onclick = ev => { ev.stopPropagation(); selectionner(card, +m[1]); };
+        p.append(b);
+      } else if (part) p.append(part);
+    });
+    frag.append(p);
+  });
+  return frag;
+}
+
+function afficher(r) {
+  const card = el("div", "a" + (r.sources && r.sources.length ? "" : " nosrc"));
+  card._r = r;
+  card.append(el("div", "verdict " + (r.couleur || "n"), r.verdict || "Réponse"));
+  card.append(rendreTexte(r.reponse || r.erreur || "", card));
+  if (r.avertissement) card.append(el("div", "meta", r.avertissement));
+  card.onclick = () => selectionner(card, 1);
+  $("chat").append(card);
+  if (r.sources && r.sources.length) selectionner(card, 1);
+  return card;
+}
+
+async function chargerDoc(code) {
+  if (!docCache[code]) docCache[code] = await (await fetch("/api/doc/" + encodeURIComponent(code))).json();
+  return docCache[code];
+}
+
+async function selectionner(card, num) {
+  const r = card._r; if (!r.sources || !r.sources.length) return;
+  const src = r.sources.find(s => s.num === num) || r.sources[0];
+  if (selCard) selCard.classList.remove("sel");
+  selCard = card; card.classList.add("sel");
+
+  $("vide").hidden = true; $("tabs").hidden = false; $("page").hidden = false; $("pdf").hidden = false;
+  const tabs = $("tabs"); tabs.innerHTML = "";
+  r.sources.forEach(s => {
+    const b = el("button", s.num === src.num ? "on" : "", `[${s.num}] ${s.doc} §${s.section.split(".")[0]}`);
+    b.type = "button"; b.title = s.libelle; b.onclick = () => selectionner(card, s.num); tabs.append(b);
+  });
+
+  const doc = await chargerDoc(src.doc);
+  const page = $("page"); page.innerHTML = "";
+  page.append(el("div", "w", "DOCUMENT FICTIF – Laboratoire d'exemple « Labguard »."));
+  page.append(el("h4", null, `${doc.code} – ${doc.titre}`));
+  let cible = null, marque = null;
+  doc.sections.forEach(sec => {
+    const h = el("h5", null, sec.section); page.append(h);
+    if (sec.section === src.section) { h.className = "cible"; cible = h; }
+    sec.phrases.forEach(ph => {
+      const p = el("p");
+      if (sec.section === src.section && src.surligner.includes(ph)) { const m = el("mark", null, ph); p.append(m); marque = marque || m; }
+      else p.textContent = ph;
+      page.append(p);
+    });
+  });
+  // Centre le passage surligné dans le panneau (sans faire défiler la page entière)
+  const cibleFinale = marque || cible;
+  if (cibleFinale) page.scrollTop = cibleFinale.offsetTop - page.clientHeight / 3;
+  else page.scrollTop = 0;
+  $("pdf").innerHTML = "";
+  $("pdf").append(`Page ${src.page} · `);
+  const a = el("a", null, "ouvrir le PDF ↗"); a.href = `/docs/${src.doc}.pdf#page=${src.page}`; a.target = "_blank";
+  $("pdf").append(a);
+}
+
+async function demander(question) {
+  $("intro").hidden = true;
+  $("chat").append(el("div", "q", question));
+  const wait = el("div", "loading", "Recherche dans les documents"); $("chat").append(wait);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  $("go").disabled = true;
+  try {
+    const res = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question }) });
+    wait.remove(); afficher(await res.json());
+  } catch (e) {
+    wait.remove(); afficher({ verdict: "Erreur", couleur: "r", reponse: "Erreur de connexion au serveur." });
+  }
+  $("go").disabled = false;
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+$("f").addEventListener("submit", e => {
+  e.preventDefault(); const v = $("q").value.trim();
+  if (v) { $("q").value = ""; demander(v); }
+});
+EX.forEach(t => { const b = el("button", null, t); b.type = "button"; b.onclick = () => demander(t); $("ex").append(b); });
+fetch("/api/info").then(r => r.json()).then(i => {
+  $("stats").textContent = `${i.documents.length} documents indexés · ${i.sections} sections`;
+  $("mode").textContent = "Mode " + i.mode;
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,2 @@
+pypdf>=5
+anthropic>=2.21   # optionnel : uniquement pour le mode Claude
