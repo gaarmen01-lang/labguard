@@ -26,6 +26,26 @@ comme fonction Python, et `vercel.json` y envoie toutes les adresses.
   Avant d'ajouter une clé, activer une protection d'accès (Vercel Authentication ou mot de passe)
   et fixer une limite de dépense chez Anthropic.
 
+## Espace admin
+
+Le bouton **Admin** (en haut à droite) ouvre l'espace admin après un mot de passe.
+L'admin voit la liste des documents, ajoute des PDF (glisser-déposer, 4 Mo maximum, texte
+obligatoire : pas de scan) et supprime ceux qu'il a ajoutés. Les 10 documents d'exemple
+sont livrés avec le code et ne peuvent pas être supprimés depuis le site.
+Un utilisateur simple ne voit que le chat ; la source s'ouvre quand il clique sur un numéro [1].
+
+Variables à définir dans Vercel (Settings → Environment Variables), puis redéployer :
+
+| Variable | Rôle |
+|---|---|
+| `ADMIN_PASSWORD` | Mot de passe de l'espace admin. Sans elle, l'admin est désactivé. |
+| `BLOB_READ_WRITE_TOKEN` | Ajoutée automatiquement quand un stockage **Vercel Blob privé** est relié au projet. Sans elle, l'ajout de documents est désactivé en ligne (le disque de Vercel est effacé à chaque redémarrage). |
+| `ANTHROPIC_API_KEY` | Optionnelle : active le mode Claude. |
+
+En local, les documents ajoutés vont dans le dossier `uploads/`.
+Sécurité : session admin par cookie signé (8 h, HttpOnly, SameSite=Strict), 5 essais de mot de passe
+par 10 minutes et par adresse IP, en-tête `X-Labguard` exigé sur les actions admin.
+
 ## Deux modes
 
 | Mode | Quand | Ce qu'il fait |
@@ -41,7 +61,8 @@ En mode Claude, la question et les passages trouvés sont envoyés à l'API Anth
 - `generate_docs.py` : crée les 10 PDF fictifs dans `docs/` (déjà générés ; nécessite `pip install -r requirements-dev.txt`).
 - `api/index.py`, `vercel.json` : déploiement Vercel.
 - `rag.py` : lecture des PDF, découpage par section, recherche (BM25), réponse.
-- `app.py` : petit serveur web (bibliothèque standard Python).
+- `app.py` : serveur web (bibliothèque standard Python) et espace admin.
+- `stockage.py` : stockage des documents ajoutés (Vercel Blob ou dossier local).
 - `static/index.html` : interface (thème sombre) : chat à gauche, et à droite la page du document
   source avec le passage surligné. Cliquer sur une réponse ou sur un numéro [1], [2] change la source affichée.
 - `designs/` : les 3 maquettes proposées (le design 3 a été retenu).

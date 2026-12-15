@@ -1,74 +1,309 @@
-"""Serveur web de Labguard (aucune dépendance web : bibliothèque standard Python).
+"""Serveur web de Labguard (bibliothèque standard Python + pypdf).
 
 Usage : python app.py   puis ouvrir http://localhost:8000
+
+Variables d'environnement :
+- ADMIN_PASSWORD : mot de passe de l'espace admin (sans elle, l'admin est désactivé).
+- BLOB_READ_WRITE_TOKEN : stockage Vercel Blob des documents ajoutés (en ligne).
+- ANTHROPIC_API_KEY : active le mode Claude (sinon mode hors ligne).
 """
+from __future__ import annotations
+
+import hashlib
+import hmac
 import json
 import os
+import re
+import threading
+import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from rag import Index, claude_disponible, repondre
+import stockage
+from rag import Index, claude_disponible, lire_pdf, repondre
 
 RACINE = Path(__file__).parent
-DOCS = RACINE / "docs"
-INDEX = Index(DOCS)
+EXEMPLES = RACINE / "docs"          # 10 documents fictifs livrés avec le code
+TAILLE_MAX = 4 * 1024 * 1024        # Vercel refuse les requêtes de plus de 4,5 Mo
+DUREE_SESSION = 8 * 3600            # une connexion admin dure 8 heures
+VERIF_STOCKAGE = 30                 # secondes entre deux vérifications du stockage
 
 
+# --------------------------------------------------------------------------
+# Bibliothèque : documents d'exemple + documents ajoutés par l'admin
+# --------------------------------------------------------------------------
+class Bibliotheque:
+    def __init__(self):
+        self.verrou = threading.Lock()
+        self.stock = stockage.ouvrir(RACINE)
+        self.exemples = {}
+        for pdf in sorted(EXEMPLES.glob("*.pdf")):
+            self.exemples[pdf.stem] = lire_pdf(pdf)
+        self.ajoutes: dict[str, list] = {}
+        self.infos_ajoutes: dict[str, dict] = {}
+        self.signature = None
+        self.derniere_verif = 0.0
+        self.erreur_stockage = None
+        self.index = Index([p for ps in self.exemples.values() for p in ps])
+        self.actualiser(force=True)
+
+    def actualiser(self, force: bool = False) -> Index:
+        """Relit le stockage si un document a été ajouté ou supprimé (même par une autre instance)."""
+        if self.stock is None or (not force and time.time() - self.derniere_verif < VERIF_STOCKAGE):
+            return self.index
+        with self.verrou:
+            self.derniere_verif = time.time()
+            try:
+                sig = self.stock.signature()
+                if sig == self.signature and not force:
+                    return self.index
+                fichiers = self.stock.lister()
+                ajoutes, infos = {}, {}
+                for f in fichiers:
+                    code = Path(f["nom"]).stem
+                    if code in self.exemples:
+                        continue
+                    try:
+                        ajoutes[code] = (self.ajoutes.get(code) if self.infos_ajoutes.get(code, {}).get("taille") == f["taille"]
+                                         else None) or lire_pdf(self.stock.lire(f["nom"]), code)
+                    except Exception:
+                        ajoutes[code] = []
+                    infos[code] = f
+                self.ajoutes, self.infos_ajoutes, self.signature = ajoutes, infos, sig
+                self.erreur_stockage = None
+                self.index = Index([p for ps in [*self.exemples.values(), *ajoutes.values()] for p in ps])
+            except Exception as e:  # stockage injoignable : on garde l'index précédent
+                self.erreur_stockage = f"{type(e).__name__}"
+        return self.index
+
+    def liste(self) -> list[dict]:
+        docs = []
+        for code, ps in self.exemples.items():
+            docs.append({"code": code, "titre": ps[0].titre if ps else code, "sections": len(ps),
+                         "origine": "exemple", "supprimable": False})
+        for code, ps in self.ajoutes.items():
+            f = self.infos_ajoutes.get(code, {})
+            docs.append({"code": code, "titre": ps[0].titre if ps else code, "sections": len(ps),
+                         "origine": "ajouté", "supprimable": True, "taille": f.get("taille"),
+                         "date": f.get("date"), "lisible": bool(ps)})
+        return docs
+
+    def pdf(self, code: str) -> bytes | None:
+        if code in self.exemples:
+            return (EXEMPLES / f"{code}.pdf").read_bytes()
+        if code in self.infos_ajoutes and self.stock is not None:
+            return self.stock.lire(self.infos_ajoutes[code]["nom"])
+        return None
+
+
+BIB = Bibliotheque()
+
+
+# --------------------------------------------------------------------------
+# Session admin : cookie signé, valable 8 heures
+# --------------------------------------------------------------------------
+TENTATIVES: dict[str, list[float]] = {}
+
+
+def _cle() -> bytes | None:
+    mdp = os.environ.get("ADMIN_PASSWORD", "")
+    return hashlib.sha256(("labguard-admin:" + mdp).encode()).digest() if mdp else None
+
+
+def jeton_admin() -> str:
+    exp = str(int(time.time()) + DUREE_SESSION)
+    sig = hmac.new(_cle(), f"admin:{exp}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def jeton_valide(jeton: str | None) -> bool:
+    cle = _cle()
+    if not cle or not jeton or "." not in jeton:
+        return False
+    exp, sig = jeton.split(".", 1)
+    attendu = hmac.new(cle, f"admin:{exp}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, attendu) and exp.isdigit() and int(exp) > time.time()
+
+
+def nom_valide(nom: str) -> str | None:
+    """Nom de fichier sûr : lettres, chiffres, tirets, points ; se termine par .pdf."""
+    nom = Path(nom).name.strip().replace(" ", "-")
+    nom = re.sub(r"[^A-Za-z0-9._-]", "", nom)
+    if not nom.lower().endswith(".pdf") or len(nom) < 5 or len(nom) > 80 or nom.startswith("."):
+        return None
+    return nom[:-4] + ".pdf"
+
+
+# --------------------------------------------------------------------------
+# Serveur HTTP
+# --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     @property
     def route(self) -> str:
         """Chemin demandé, sans paramètres de requête."""
         return unquote(urlsplit(self.path).path)
 
-    def _send(self, code, body: bytes, ctype: str):
+    def _send(self, code, body: bytes, ctype: str, entetes: dict | None = None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (entetes or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+    def _json(self, obj, code=200, entetes=None):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", entetes)
 
+    def _corps(self, maxi: int) -> bytes | None:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > maxi:
+            return None
+        return self.rfile.read(n) if n else b""
+
+    def _ip(self) -> str:
+        return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+
+    def _admin(self) -> bool:
+        c = SimpleCookie(self.headers.get("Cookie") or "")
+        return jeton_valide(c["lg_admin"].value if "lg_admin" in c else None)
+
+    def _cookie(self, valeur: str, age: int) -> dict:
+        secure = "; Secure" if os.environ.get("VERCEL") else ""
+        return {"Set-Cookie": f"lg_admin={valeur}; Max-Age={age}; Path=/; HttpOnly; SameSite=Strict{secure}"}
+
+    def _exiger_admin(self) -> bool:
+        """Toute action admin exige la session ET l'en-tête X-Labguard (protection CSRF)."""
+        if not self._admin() or self.headers.get("X-Labguard") != "1":
+            self._json({"erreur": "Connexion admin requise."}, 401)
+            return False
+        return True
+
+    # ---------------------------------------------------------------- GET
     def do_GET(self):
-        if self.route in ("/", "/index.html"):
-            self._send(200, (RACINE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
-        elif self.route == "/api/info":
-            docs = sorted({(p.doc, p.titre) for p in INDEX.passages})
-            self._json({"mode": "Claude" if claude_disponible() else "hors ligne",
-                        "sections": len(INDEX.passages),
-                        "documents": [{"code": c, "titre": t} for c, t in docs]})
-        elif self.route.startswith("/api/doc/"):
-            code = self.route[len("/api/doc/"):]
-            secs = INDEX.document(code)
+        r = self.route
+        if r in ("/", "/index.html"):
+            return self._send(200, (RACINE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if r == "/api/admin/etat":
+            return self._json({"configure": bool(_cle()), "connecte": self._admin()})
+        if r == "/api/admin/documents":
+            if not self._exiger_admin():
+                return
+            index = BIB.actualiser(force=True)
+            return self._json({
+                "documents": BIB.liste(),
+                "sections": len(index.passages),
+                "mode": "Claude" if claude_disponible() else "hors ligne",
+                "stockage": BIB.stock.nom if BIB.stock else None,
+                "erreur_stockage": BIB.erreur_stockage,
+                "taille_max": TAILLE_MAX,
+            })
+        if r.startswith("/api/doc/"):
+            code = r[len("/api/doc/"):]
+            secs = BIB.actualiser().document(code)
             if not secs:
                 return self._json({"erreur": "introuvable"}, 404)
-            self._json({"code": code, "titre": secs[0].titre,
-                        "sections": [{"section": p.section, "page": p.page, "phrases": p.phrases} for p in secs]})
-        elif self.route.startswith("/docs/"):
-            nom = Path(self.route[len("/docs/"):]).name  # empêche de sortir du dossier
-            f = DOCS / nom
-            if f.suffix == ".pdf" and f.is_file():
-                self._send(200, f.read_bytes(), "application/pdf")
-            else:
-                self._json({"erreur": "introuvable"}, 404)
-        else:
-            self._json({"erreur": "introuvable"}, 404)
+            return self._json({"code": code, "titre": secs[0].titre, "exemple": code in BIB.exemples,
+                               "sections": [{"section": p.section, "page": p.page, "phrases": p.phrases} for p in secs]})
+        if r.startswith("/docs/"):
+            code = Path(r[len("/docs/"):]).stem
+            data = BIB.pdf(code)
+            if data is None:
+                return self._json({"erreur": "introuvable"}, 404)
+            return self._send(200, data, "application/pdf",
+                              {"Content-Disposition": f'inline; filename="{code}.pdf"'})
+        return self._json({"erreur": "introuvable"}, 404)
 
+    # ---------------------------------------------------------------- POST
     def do_POST(self):
-        if self.route != "/api/ask":
+        r = self.route
+        if r == "/api/ask":
+            corps = self._corps(10_000)
+            if corps is None:
+                return self._json({"erreur": "question trop longue"}, 413)
+            try:
+                question = (json.loads(corps or b"{}").get("question") or "").strip()
+            except (json.JSONDecodeError, AttributeError):
+                return self._json({"erreur": "requête invalide"}, 400)
+            if not question:
+                return self._json({"erreur": "question vide"}, 400)
+            return self._json(repondre(BIB.actualiser(), question[:1000]))
+
+        if r == "/api/admin/connexion":
+            if not _cle():
+                return self._json({"erreur": "L'admin n'est pas configuré (variable ADMIN_PASSWORD absente)."}, 503)
+            ip, maintenant = self._ip(), time.time()
+            essais = [t for t in TENTATIVES.get(ip, []) if maintenant - t < 600]
+            if len(essais) >= 5:
+                return self._json({"erreur": "Trop d'essais. Réessaie dans 10 minutes."}, 429)
+            corps = self._corps(2_000) or b"{}"
+            try:
+                mdp = str(json.loads(corps).get("motdepasse") or "")
+            except (json.JSONDecodeError, AttributeError):
+                mdp = ""
+            if hmac.compare_digest(mdp.encode(), os.environ.get("ADMIN_PASSWORD", "").encode()):
+                TENTATIVES.pop(ip, None)
+                return self._json({"ok": True}, entetes=self._cookie(jeton_admin(), DUREE_SESSION))
+            TENTATIVES[ip] = essais + [maintenant]
+            time.sleep(1)
+            return self._json({"erreur": "Mot de passe incorrect."}, 401)
+
+        if r == "/api/admin/deconnexion":
+            return self._json({"ok": True}, entetes=self._cookie("", 0))
+
+        if r == "/api/admin/documents":
+            if not self._exiger_admin():
+                return
+            if BIB.stock is None:
+                return self._json({"erreur": "Aucun stockage configuré : impossible d'enregistrer le document."}, 503)
+            nom = nom_valide(unquote(self.headers.get("X-Nom-Fichier") or ""))
+            if not nom:
+                return self._json({"erreur": "Nom de fichier invalide : il doit se terminer par .pdf."}, 400)
+            code = nom[:-4]
+            if code in BIB.exemples or code in BIB.ajoutes:
+                return self._json({"erreur": f"Un document « {code} » existe déjà. Supprime-le d'abord ou renomme le fichier."}, 409)
+            data = self._corps(TAILLE_MAX)
+            if data is None:
+                return self._json({"erreur": "Fichier trop lourd (4 Mo maximum)."}, 413)
+            if not data.startswith(b"%PDF"):
+                return self._json({"erreur": "Ce fichier n'est pas un PDF."}, 400)
+            try:
+                passages = lire_pdf(data, code)
+            except Exception:
+                return self._json({"erreur": "PDF illisible ou protégé."}, 400)
+            if not passages:
+                return self._json({"erreur": "Aucun texte trouvé : PDF scanné (image) non pris en charge."}, 400)
+            try:
+                BIB.stock.ecrire(nom, data)
+            except Exception as e:
+                return self._json({"erreur": f"Échec de l'enregistrement ({type(e).__name__})."}, 502)
+            BIB.actualiser(force=True)
+            return self._json({"ok": True, "code": code, "sections": len(passages)})
+
+        return self._json({"erreur": "introuvable"}, 404)
+
+    # ---------------------------------------------------------------- DELETE
+    def do_DELETE(self):
+        r = self.route
+        if not r.startswith("/api/admin/documents/"):
             return self._json({"erreur": "introuvable"}, 404)
-        n = int(self.headers.get("Content-Length", 0))
-        if n > 10_000:
-            return self._json({"erreur": "question trop longue"}, 413)
+        if not self._exiger_admin():
+            return
+        code = Path(r[len("/api/admin/documents/"):]).name
+        if code in BIB.exemples:
+            return self._json({"erreur": "Les documents d'exemple ne peuvent pas être supprimés."}, 400)
+        info = BIB.infos_ajoutes.get(code)
+        if not info or BIB.stock is None:
+            return self._json({"erreur": "Document introuvable."}, 404)
         try:
-            question = (json.loads(self.rfile.read(n) or b"{}").get("question") or "").strip()
-        except json.JSONDecodeError:
-            return self._json({"erreur": "requête invalide"}, 400)
-        if not question:
-            return self._json({"erreur": "question vide"}, 400)
-        self._json(repondre(INDEX, question[:1000]))
+            BIB.stock.supprimer(info["nom"])
+        except Exception as e:
+            return self._json({"erreur": f"Échec de la suppression ({type(e).__name__})."}, 502)
+        BIB.actualiser(force=True)
+        return self._json({"ok": True})
 
     def log_message(self, fmt, *args):
         pass
@@ -76,7 +311,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    print(f"Labguard : {len(INDEX.passages)} passages indexés, mode "
-          f"{'Claude' if claude_disponible() else 'hors ligne'}.")
+    print(f"Labguard : {len(BIB.index.passages)} passages indexés, mode "
+          f"{'Claude' if claude_disponible() else 'hors ligne'}, stockage : "
+          f"{BIB.stock.nom if BIB.stock else 'aucun'}, admin : {'activé' if _cle() else 'désactivé (ADMIN_PASSWORD absent)'}.")
     print(f"Ouvre http://localhost:{port}")
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

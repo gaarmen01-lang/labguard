@@ -11,6 +11,7 @@ le dit clairement.
 """
 from __future__ import annotations
 
+import io
 import math
 import os
 import re
@@ -125,11 +126,21 @@ class Passage:
 TITRE_SECTION = re.compile(r"^\d+\.\s+\S")
 
 
-def lire_pdf(path: Path) -> list[Passage]:
-    reader = PdfReader(str(path))
-    code = path.stem
+def lire_pdf(source: Path | bytes, code: str | None = None) -> list[Passage]:
+    """Découpe un PDF en passages : une section par titre numéroté (« 1. Objet »).
+
+    Un PDF sans titres numérotés est découpé par page, pour que tout document
+    ajouté par l'admin soit cherchable.
+    """
+    if isinstance(source, (bytes, bytearray)):
+        reader = PdfReader(io.BytesIO(source))
+        code = code or "document"
+    else:
+        reader = PdfReader(str(source))
+        code = code or source.stem
     titre = (reader.metadata.title if reader.metadata and reader.metadata.title else code)
-    titre = re.sub(rf"^{re.escape(code)}\s*", "", titre).strip(" –-") or code
+    titre = re.sub(rf"^{re.escape(code)}\s*", "", str(titre)).strip(" –-") or code
+    entete = sans_accents(f"{code} – {titre}")
     passages: list[Passage] = []
     courant: Passage | None = None
     for num, page in enumerate(reader.pages, start=1):
@@ -140,8 +151,14 @@ def lire_pdf(path: Path) -> list[Passage]:
             if TITRE_SECTION.match(ligne) and len(ligne) < 90 and not ligne.endswith("."):
                 courant = Passage(code, titre, ligne, num, "")
                 passages.append(courant)
-            elif courant is not None:
-                courant.texte += ("\n" if courant.texte else "") + ligne
+                continue
+            if courant is None and (ligne.startswith(code) or sans_accents(ligne) in entete):
+                continue  # en-tête du document (code et titre), déjà connu
+            if courant is None or (courant.section.startswith("Page ") and courant.page != num):
+                courant = Passage(code, titre, f"Page {num}", num, "")
+                passages.append(courant)
+            courant.texte += ("\n" if courant.texte else "") + ligne
+    passages = [p for p in passages if p.texte.strip()]
     for p in passages:
         p.phrases = decouper_phrases(p.texte)
     return passages
@@ -165,10 +182,14 @@ def decouper_phrases(texte: str) -> list[str]:
 # Index BM25
 # --------------------------------------------------------------------------
 class Index:
-    def __init__(self, dossier: Path):
-        self.passages: list[Passage] = []
-        for pdf in sorted(dossier.glob("*.pdf")):
-            self.passages.extend(lire_pdf(pdf))
+    def __init__(self, source: Path | list[Passage]):
+        """source : un dossier de PDF, ou une liste de passages déjà lus."""
+        if isinstance(source, Path):
+            self.passages: list[Passage] = []
+            for pdf in sorted(source.glob("*.pdf")):
+                self.passages.extend(lire_pdf(pdf))
+        else:
+            self.passages = list(source)
         self.docs_termes = [termes(f"{p.titre} {p.section} {p.texte}") for p in self.passages]
         self.vocab = set(t for d in self.docs_termes for t in d)
         n = len(self.docs_termes)
