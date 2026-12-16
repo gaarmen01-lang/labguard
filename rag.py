@@ -293,17 +293,34 @@ def _modele_voyage() -> str:
     return os.environ.get("LABGUARD_VOYAGE_MODELE", "voyage-4")
 
 
+# Depuis le rachat par MongoDB, les nouvelles clés se créent dans MongoDB Atlas et
+# s'utilisent sur ai.mongodb.com ; les anciennes clés Voyage sur api.voyageai.com.
+# LABGUARD_VOYAGE_URL force l'adresse (ex. https://eu.ai.mongodb.com/v1 pour une clé Europe).
+_VOYAGE_URLS = ["https://ai.mongodb.com/v1", "https://api.voyageai.com/v1"]
+
+
 def _voyage(route: str, corps: dict):
     """Appel minimal à l'API Voyage (sans dépendance). Lève une exception en cas d'échec."""
     import json
+    import urllib.error
     import urllib.request
 
-    req = urllib.request.Request(
-        f"https://api.voyageai.com/v1/{route}", data=json.dumps(corps).encode(),
-        headers={"Authorization": f"Bearer {os.environ['VOYAGE_API_KEY']}",
-                 "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.load(r)["data"]
+    urls = [os.environ["LABGUARD_VOYAGE_URL"]] if os.environ.get("LABGUARD_VOYAGE_URL") else _VOYAGE_URLS
+    for n, base in enumerate(urls):
+        req = urllib.request.Request(
+            f"{base.rstrip('/')}/{route}", data=json.dumps(corps).encode(),
+            headers={"Authorization": f"Bearer {os.environ['VOYAGE_API_KEY']}",
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.load(r)["data"]
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and n + 1 < len(urls):
+                continue  # clé refusée ici : essayer l'autre adresse
+            raise
+    if len(urls) > 1 and base != urls[0]:
+        _VOYAGE_URLS.reverse()  # retenir l'adresse qui marche pour les appels suivants
     if route == "embeddings":
         return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
     return data

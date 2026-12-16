@@ -96,7 +96,10 @@ numérotés (« 1. Objet », « 2. Tubes… »). Les PDF scannés (images) ne so
 | `hybride+rerank` | Hybride, puis les 10 meilleurs passages sont re-triés en les lisant en entier. Défaut si `VOYAGE_API_KEY` existe. |
 
 Les vecteurs sont de vrais vecteurs sémantiques (Voyage AI, `voyage-4`) si `VOYAGE_API_KEY` est définie, et le
-reranking utilise alors `rerank-2.5`. Sans clé, des vecteurs locaux (fragments de mots) et un reranking local
+reranking utilise alors `rerank-3`. La clé se crée dans MongoDB Atlas (AI Model APIs → Model API Keys) ;
+le code essaie `ai.mongodb.com` puis `api.voyageai.com` (anciennes clés). `LABGUARD_VOYAGE_URL` force l'adresse.
+La réponse de `/api/ask` indique la recherche utilisée (`recherche`). Pour mesurer le site en ligne :
+`python corpus/evaluer_en_ligne.py https://armeng-labguard.vercel.app`. Sans clé, des vecteurs locaux (fragments de mots) et un reranking local
 sont utilisés ; ils n'améliorent pas les résultats sur nos questions, d'où le défaut `bm25`.
 En cas de panne de Voyage, le site repasse automatiquement en local.
 
