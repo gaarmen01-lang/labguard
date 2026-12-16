@@ -373,14 +373,34 @@ def _modele_voyage() -> str:
 _VOYAGE_URLS = ["https://ai.mongodb.com/v1", "https://api.voyageai.com/v1"]
 
 
+# Pendant une évaluation, mieux vaut attendre la fin de la limite de débit Voyage que
+# passer en repli : sinon le test ne mesure pas Voyage. 0 = ne jamais attendre (site normal).
+_ATTENTE_429 = {"jusqu_a": 0.0}
+
+
+def attendre_limite_voyage(jusqu_a: float) -> None:
+    """Jusqu'à cette heure (time.time()), un refus 429 de Voyage est réessayé après une pause."""
+    _ATTENTE_429["jusqu_a"] = jusqu_a
+
+
+def _pause_429(e) -> float:
+    try:
+        return min(max(float(e.headers.get("Retry-After") or 20), 1.0), 30.0)
+    except (AttributeError, TypeError, ValueError):
+        return 20.0
+
+
 def _voyage(route: str, corps: dict):
     """Appel minimal à l'API Voyage (sans dépendance). Lève une exception en cas d'échec."""
     import json
+    import time
     import urllib.error
     import urllib.request
 
     urls = [os.environ["LABGUARD_VOYAGE_URL"]] if os.environ.get("LABGUARD_VOYAGE_URL") else _VOYAGE_URLS
-    for n, base in enumerate(urls):
+    n = 0
+    while True:
+        base = urls[n]
         req = urllib.request.Request(
             f"{base.rstrip('/')}/{route}", data=json.dumps(corps).encode(),
             headers={"Authorization": f"Bearer {os.environ['VOYAGE_API_KEY']}",
@@ -391,7 +411,12 @@ def _voyage(route: str, corps: dict):
             break
         except urllib.error.HTTPError as e:
             if e.code in (401, 403) and n + 1 < len(urls):
-                continue  # clé refusée ici : essayer l'autre adresse
+                n += 1  # clé refusée ici : essayer l'autre adresse
+                continue
+            pause = _pause_429(e) if e.code == 429 else 0.0
+            if pause and time.time() + pause < _ATTENTE_429["jusqu_a"]:
+                time.sleep(pause)  # limite de débit : patienter puis réessayer (évaluation)
+                continue
             raise
     if len(urls) > 1 and base != urls[0]:
         _VOYAGE_URLS.reverse()  # retenir l'adresse qui marche pour les appels suivants

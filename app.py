@@ -23,7 +23,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import stockage
-from rag import MODES_RECHERCHE, Index, Passage, VecteursVoyage, claude_disponible, lire_pdf, repondre
+from rag import (MODES_RECHERCHE, Index, Passage, VecteursVoyage, attendre_limite_voyage,
+                 claude_disponible, lire_pdf, repondre)
 
 RACINE = Path(__file__).parent
 EXEMPLES = RACINE / "corpus" / "pdf"  # 100 documents fictifs livrés avec le code (corpus de test)
@@ -237,7 +238,7 @@ def _evaluation(index: Index, params: dict) -> dict:
     """Pose au site une tranche des questions de test et juge les réponses.
 
     Paramètres : jeu = principal | controle | nouveaux, debut, n (20 au plus),
-    mode = bm25 | hybride | hybride+rerank (par défaut : celui du site).
+    mode = bm25 | hybride | hybride+rerank (par défaut : celui du site), patient=1.
     Les vecteurs des questions sont demandés à Voyage en un seul appel par tranche,
     pour rester sous la limite de débit d'un compte gratuit.
     """
@@ -250,22 +251,35 @@ def _evaluation(index: Index, params: dict) -> dict:
     n = min(max(int(params.get("n", 20) or 20), 1), 20)
     mode = params.get("mode") if params.get("mode") in MODES_RECHERCHE else None
     tranche = questions[debut:debut + n]
-    if index.voyage_actif and (mode or index.mode) != "bm25":
-        try:
-            VecteursVoyage.prechauffer([index.reecrire(x["q"]) for x in tranche])
-        except Exception:
-            pass  # chaque question retentera, avec repli BM25 si Voyage refuse
+    # patient=1 : si Voyage limite le débit, on attend au lieu de passer en repli, et on
+    # s'arrête avant la limite de temps de Vercel ; « suivant » dit où reprendre.
+    patient = params.get("patient") in ("1", "oui", "true")
+    fin = time.time() + 40 if patient else 0.0
+    attendre_limite_voyage(fin)
     resultats = []
-    for item in tranche:
-        r = _repondre_avec_etat(index, item["q"], mode)
-        resultats.append({"q": item["q"], **juger(item, r), "recherche": r.get("recherche")})
+    try:
+        if index.voyage_actif and (mode or index.mode) != "bm25":
+            try:  # patient : les vecteurs de tout le jeu en un appel, gardés pour la suite
+                VecteursVoyage.prechauffer([index.reecrire(x["q"]) for x in (questions if patient else tranche)])
+            except Exception:
+                pass  # chaque question retentera, avec repli BM25 si Voyage refuse
+        for item in tranche:
+            if patient and resultats and time.time() > fin - 5:
+                break
+            r = _repondre_avec_etat(index, item["q"], mode)
+            if patient and "repli" in (r.get("recherche") or ""):
+                break  # pas comptée : ce ne serait pas une mesure de Voyage
+            resultats.append({"q": item["q"], **juger(item, r), "recherche": r.get("recherche")})
+    finally:
+        attendre_limite_voyage(0.0)
+    suivant = debut + len(resultats)
     from collections import Counter
     bilan = dict(Counter(x["etat"] for x in resultats))
     bilan["source1 correcte"] = sum(1 for x in resultats if x["source1"])
     bilan["archive citée"] = sum(1 for x in resultats if x["archive"])
     bilan["sans Voyage (repli)"] = sum(1 for x in resultats if "repli" in (x["recherche"] or ""))
     return {"jeu": params.get("jeu", "nouveaux"), "total": len(questions), "debut": debut,
-            "suivant": debut + n if debut + n < len(questions) else None,
+            "suivant": suivant if suivant < len(questions) else None,
             "recherche": f"{mode or index.mode} · vecteurs : {index.vecteurs.nom}",
             "bilan": bilan, "resultats": resultats}
 
@@ -334,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
             BIB.completer_vecteurs()
             return self._json(BIB.etat())
         if r == "/api/evaluation":  # questions de test posées au site lui-même (voir evaluation.py)
-            if not _limite("evaluation", 40, 3600):
+            if not _limite("evaluation", 150, 3600):
                 return self._json({"erreur": "trop d'appels, réessaie plus tard"}, 429)
             return self._json(_evaluation(BIB.actualiser(), self.parametres))
         if r == "/api/admin/etat":
