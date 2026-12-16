@@ -235,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
                 "documents": BIB.liste(),
                 "sections": len(index.passages),
                 "mode": "Claude" if claude_disponible() else "hors ligne",
+                "recherche": f"{index.mode} · vecteurs : {index.vecteurs.nom}",
+                "avertissement": index.avertissement,
                 "stockage": BIB.stock.nom if BIB.stock else None,
                 "erreur_stockage": BIB.erreur_stockage,
                 "taille_max": TAILLE_MAX,
@@ -268,7 +270,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"erreur": "requête invalide"}, 400)
             if not question:
                 return self._json({"erreur": "question vide"}, 400)
-            return self._json(repondre(BIB.actualiser(), question[:1000]))
+            index = BIB.actualiser()
+            rep = repondre(index, question[:1000])
+            # Recherche réellement utilisée (pour vérifier que Voyage AI est actif)
+            rep["recherche"] = f"{index.mode} · vecteurs : {index.vecteurs.nom}"
+            if index.avertissement and not rep.get("avertissement"):
+                rep["avertissement"] = index.avertissement
+            return self._json(rep)
 
         if r == "/api/admin/connexion":
             if not _cle():

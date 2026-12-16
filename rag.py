@@ -448,7 +448,7 @@ class Index:
         if os.environ.get("VOYAGE_API_KEY") and candidats:
             try:
                 data = _voyage("rerank", {
-                    "query": question, "model": os.environ.get("LABGUARD_VOYAGE_RERANK", "rerank-2.5"),
+                    "query": question, "model": os.environ.get("LABGUARD_VOYAGE_RERANK", "rerank-3"),
                     "documents": [self.passages[i].source + "\n" + self.passages[i].texte for i in candidats]})
                 return [candidats[d["index"]] for d in sorted(data, key=lambda d: -d["relevance_score"])]
             except Exception:
