@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import stockage
-from rag import Index, Passage, VecteursVoyage, claude_disponible, lire_pdf, repondre
+from rag import MODES_RECHERCHE, Index, Passage, VecteursVoyage, claude_disponible, lire_pdf, repondre
 
 RACINE = Path(__file__).parent
 EXEMPLES = RACINE / "corpus" / "pdf"  # 100 documents fictifs livrés avec le code (corpus de test)
@@ -224,10 +224,10 @@ def _limite(nom: str, nombre: int, periode: float) -> bool:
     return True
 
 
-def _repondre_avec_etat(index: Index, question: str) -> dict:
-    rep = repondre(index, question)
+def _repondre_avec_etat(index: Index, question: str, mode: str | None = None) -> dict:
+    rep = repondre(index, question, mode)
     # Recherche réellement utilisée (pour vérifier que Voyage AI est actif)
-    rep["recherche"] = f"{index.mode} · vecteurs : {index.vecteurs.nom}"
+    rep["recherche"] = f"{mode or index.mode} · vecteurs : {index.vecteurs.nom}"
     if index.repli:
         rep["recherche"] += f" · repli : {index.repli}"
     return rep
@@ -236,7 +236,10 @@ def _repondre_avec_etat(index: Index, question: str) -> dict:
 def _evaluation(index: Index, params: dict) -> dict:
     """Pose au site une tranche des questions de test et juge les réponses.
 
-    Paramètres : jeu = principal | controle | nouveaux, debut, n (20 au plus).
+    Paramètres : jeu = principal | controle | nouveaux, debut, n (20 au plus),
+    mode = bm25 | hybride | hybride+rerank (par défaut : celui du site).
+    Les vecteurs des questions sont demandés à Voyage en un seul appel par tranche,
+    pour rester sous la limite de débit d'un compte gratuit.
     """
     from evaluation import _jeux_corpus, juger
     jeux = dict(zip(["principal", "controle", "nouveaux"], _jeux_corpus().values()))
@@ -245,9 +248,16 @@ def _evaluation(index: Index, params: dict) -> dict:
         return {"erreur": f"jeu inconnu, choisir parmi {list(jeux)}"}
     debut = max(int(params.get("debut", 0) or 0), 0)
     n = min(max(int(params.get("n", 20) or 20), 1), 20)
+    mode = params.get("mode") if params.get("mode") in MODES_RECHERCHE else None
+    tranche = questions[debut:debut + n]
+    if index.voyage_actif and (mode or index.mode) != "bm25":
+        try:
+            VecteursVoyage.prechauffer([index.reecrire(x["q"]) for x in tranche])
+        except Exception:
+            pass  # chaque question retentera, avec repli BM25 si Voyage refuse
     resultats = []
-    for item in questions[debut:debut + n]:
-        r = _repondre_avec_etat(index, item["q"])
+    for item in tranche:
+        r = _repondre_avec_etat(index, item["q"], mode)
         resultats.append({"q": item["q"], **juger(item, r), "recherche": r.get("recherche")})
     from collections import Counter
     bilan = dict(Counter(x["etat"] for x in resultats))
@@ -256,7 +266,8 @@ def _evaluation(index: Index, params: dict) -> dict:
     bilan["sans Voyage (repli)"] = sum(1 for x in resultats if "repli" in (x["recherche"] or ""))
     return {"jeu": params.get("jeu", "nouveaux"), "total": len(questions), "debut": debut,
             "suivant": debut + n if debut + n < len(questions) else None,
-            "recherche": BIB.etat()["recherche"], "bilan": bilan, "resultats": resultats}
+            "recherche": f"{mode or index.mode} · vecteurs : {index.vecteurs.nom}",
+            "bilan": bilan, "resultats": resultats}
 
 
 # --------------------------------------------------------------------------

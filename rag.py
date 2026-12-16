@@ -310,10 +310,27 @@ class VecteursVoyage:
             VecteursVoyage.modifie = True
         self.vecs = [self._cache[c] for c in cles]
 
+    _requetes: dict[str, list[float]] = {}  # vecteurs des questions déjà posées
+
     def similarites(self, question: str) -> list[float]:
-        (q,) = _voyage("embeddings", {"input": [question], "input_type": "query",
-                                       "model": _modele_voyage()})
+        cle = f"{_modele_voyage()}:{question}"
+        if cle not in self._requetes:
+            self.prechauffer([question])
+        q = self._requetes[cle]
         return [sum(a * b for a, b in zip(q, v)) for v in self.vecs]
+
+    @classmethod
+    def prechauffer(cls, questions: list[str]) -> None:
+        """Calcule en UN appel les vecteurs de plusieurs questions (utile pour l'évaluation)."""
+        modele = _modele_voyage()
+        manquantes = [q for q in dict.fromkeys(questions) if f"{modele}:{q}" not in cls._requetes]
+        for i in range(0, len(manquantes), 128):
+            lot = manquantes[i:i + 128]
+            vecs = _voyage("embeddings", {"input": lot, "input_type": "query", "model": modele})
+            for q, v in zip(lot, vecs):
+                cls._requetes[f"{modele}:{q}"] = v
+        if len(cls._requetes) > 5000:  # borne la mémoire
+            cls._requetes.clear()
 
     # ---- sauvegarde compacte du cache (demi-précision, base64) ----
     @classmethod
@@ -516,10 +533,11 @@ class Index:
         self.repli = ""
         try:
             sims = self.vecteurs.similarites(question)
-        except Exception as e:  # API de vecteurs en panne : vecteurs locaux
-            self.repli = f"vecteurs locaux ({_cause(e)})"
-            sims = VecteursLocaux([f"{p.titre} {p.section} {p.texte}" for p in self.passages]
-                                  ).similarites(question)
+        except Exception as e:
+            # Voyage indisponible (panne, limite de débit) : BM25 seul, le meilleur mode
+            # sans vrais vecteurs (les vecteurs locaux font moins bien, voir evaluation.py).
+            self.repli = f"BM25 seul ({_cause(e)})"
+            return [(bm25[i], self.passages[i]) for i in ordre_bm25[:k]]
         ordre_vec = [i for i in sorted(range(len(sims)), key=lambda i: -sims[i])[:20] if sims[i] > 0]
         fusion = _fusion_rrf([ordre_bm25, ordre_vec])
         ordre = sorted(fusion, key=lambda i: -fusion[i])
@@ -780,7 +798,10 @@ def claude_disponible() -> bool:
                 or (Path.home() / ".config" / "anthropic").exists())
 
 
-def repondre(index: Index, question: str) -> dict:
+def repondre(index: Index, question: str, mode: str | None = None) -> dict:
+    """mode : force la recherche (bm25, hybride, hybride+rerank) en mode hors ligne."""
+    if mode:
+        return repondre_hors_ligne(index, question, mode=mode)
     if claude_disponible():
         try:
             return repondre_claude(index, question)
