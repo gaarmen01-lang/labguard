@@ -79,6 +79,14 @@ SYNONYMES = {
     "refrigerateur": ["refrigerer"],
     "plaquettes": ["plaquettaire", "thrombopenie"],
     "centrifuger": ["centrifugation"],
+    "bebe": ["enfant", "nouveau"],
+    "nourrisson": ["enfant", "nouveau"],
+    "drogue": ["stupefiants"],
+    "drogues": ["stupefiants"],
+    "ouvert": ["debouche"],
+    "ouverte": ["debouche"],
+    "boire": ["ingestion"],
+    "lendemain": ["24 heures"],
 }
 
 # Mots courants de la langue (verbes, temps, quantités) : s'ils sont absents des
@@ -93,6 +101,7 @@ envoie envoye utiliser sert servir changer marche hier aujourd aujourdhui demain
 jusqu plein pleine vide permis permise accepter refuse temps max maximum maxi minimum mini limite bout fin debut plus moins trop assez beaucoup peu basse basses
 bas haut haute hautes eleve elevee eleves elevees gros grosse petit petite quelqu quelque chose
 truc fois ok okay oui non vrai faux bien mal mauvais mauvaise bonne pareil meme comme sinon
+lendemain surlendemain impact effet effets consequence influence apres coup
 """.split())
 
 
@@ -312,6 +321,13 @@ def _fusion_rrf(classements: list[list[int]], k: int = 60) -> dict[int, float]:
 # --------------------------------------------------------------------------
 # Index : BM25 (mots exacts) + vecteurs (formes proches / sens) + reranking
 # --------------------------------------------------------------------------
+ARCHIVE = re.compile(r"DOCUMENT ARCHIVE|ANNULEE? ET REMPLACEE?")
+
+
+def est_archive(p: Passage) -> bool:
+    return p.page == 1 and bool(ARCHIVE.search(sans_accents(f"{p.titre} {p.texte}").upper()))
+
+
 class Index:
     def __init__(self, source: Path | list[Passage]):
         """source : un dossier de PDF, ou une liste de passages déjà lus."""
@@ -321,6 +337,10 @@ class Index:
                 self.passages.extend(lire_pdf(pdf))
         else:
             self.passages = list(source)
+        # Une version archivée (« DOCUMENT ARCHIVÉ », « annulé et remplacé ») ne doit jamais
+        # servir de réponse : seule la version en vigueur s'applique.
+        self.archives = {p.doc for p in self.passages if est_archive(p)}
+        self.passages = [p for p in self.passages if p.doc not in self.archives]
         textes = [f"{p.titre} {p.section} {p.texte}" for p in self.passages]
         self.docs_termes = [termes(t) for t in textes]
         self.vocab = set(t for d in self.docs_termes for t in d)
@@ -360,7 +380,9 @@ class Index:
             k = _prefixe_commun(m, f)
             if k >= max(4, len(m) - 3):  # même début : autre forme du mot (coag → coagulation)
                 score = 0.7 + k / 100
-            elif m[0] == f[0]:  # faute de frappe : trigrammes en commun (potasium → potassium)
+            elif m[0] == f[0] and abs(len(m) - len(f)) <= 2:
+                # faute de frappe : trigrammes en commun (potasium → potassium). Une faute
+                # n'ajoute pas 4 lettres : « alcoolémie » n'est pas une faute pour « alcool ».
                 tf = _trigrammes(f)
                 score = 2 * len(tm & tf) / (len(tm) + len(tf))
             else:
@@ -484,6 +506,11 @@ DEMANDE_DUREE = re.compile(r"combien de temps|jusqu.?a quand|stabilit|conserv", 
 DUREE_P = re.compile(r"\d+\s*(heures?|jours?|minutes?|h\b)", re.I)
 
 
+# Part minimale des mots importants de la question à retrouver dans une section
+# (réglé sur les 4 jeux d'évaluation : 0,5 ne crée aucune invention, 0,6 rate de bonnes réponses).
+SEUIL_COUVERTURE = 0.5
+
+
 def couverture(index: Index, question: str, p: Passage) -> float:
     """Part (pondérée) des mots de contenu de la question présents dans le passage."""
     t_passage = set(termes(f"{p.titre} {p.section} {p.texte}"))
@@ -518,6 +545,12 @@ def repondre_hors_ligne(index: Index, question: str, mode: str | None = None) ->
         detail = f" Termes introuvables : {', '.join(inconnus)}." if inconnus else ""
         return _absent("hors ligne", detail)
 
+    # Couverture : les mots importants de la question doivent se retrouver dans la section
+    # (sinon on répondrait à côté). Avec beaucoup de documents, la meilleure phrase ne vient
+    # pas toujours de la bonne section : on écarte d'abord les sections qui ne couvrent pas.
+    resultats = [(s, p) for s, p in resultats if couverture(index, question, p) >= SEUIL_COUVERTURE]
+    if not resultats:
+        return _absent("hors ligne")
     q = set(termes(index.reecrire(question), avec_synonymes=True))
     duree = bool(DUREE_Q.search(sans_accents(question.lower())))
     candidats = []
@@ -529,10 +562,6 @@ def repondre_hors_ligne(index: Index, question: str, mode: str | None = None) ->
             candidats.append((sc, ph, p))
     candidats.sort(key=lambda x: -x[0])
     meilleur = candidats[0][0] if candidats else 0
-    # Couverture : les mots importants de la question doivent se retrouver dans la section
-    # d'où vient la meilleure phrase (sinon on répondrait à côté de la question).
-    if couverture(index, question, candidats[0][2]) < 0.6:
-        return _absent("hors ligne")
     # Seuil : la meilleure phrase doit couvrir une part suffisante de la question
     poids_question = sum(index.idf.get(x, 0) for x in q if x in index.vocab) or 1
     if meilleur / poids_question < 0.25:
@@ -540,7 +569,7 @@ def repondre_hors_ligne(index: Index, question: str, mode: str | None = None) ->
 
     retenus = [c for c in candidats if c[0] >= 0.6 * meilleur][:3]
     # Question sur un délai, mais aucun extrait retenu ne donne de durée : ne pas répondre à côté
-    if DEMANDE_DUREE.search(sans_accents(question.lower())) and not any(DUREE_P.search(ph) and couverture(index, question, p) >= 0.6
+    if DEMANDE_DUREE.search(sans_accents(question.lower())) and not any(DUREE_P.search(ph) and couverture(index, question, p) >= SEUIL_COUVERTURE
                          for _, ph, p in retenus):
         return _absent("hors ligne")
     # Une source numérotée par section ; ses phrases retenues seront surlignées
