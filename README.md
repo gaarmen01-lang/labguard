@@ -103,3 +103,17 @@ En cas de panne de Voyage, le site repasse automatiquement en local.
 **Évaluation.** `python evaluation.py --tout --comparer` mesure, pour chaque mode : le rang du bon passage
 (Top 1, Top 3, MRR), les réponses justes / à côté / manquées, les « je ne sais pas » corrects, les inventions
 et la fidélité des extraits aux PDF. Deux jeux : principal (47 questions) et contrôle (26 questions).
+
+## Corpus de test : 100 PDF fictifs
+
+`corpus/pdf/` contient 100 documents **fictifs** pour tester Labguard à plus grande échelle
+(ils ne sont pas chargés par le site, qui garde les 10 exemples de `docs/`) :
+
+- les 10 documents d'origine ;
+- 55 fiches analyses (`LG-ANA-001` à `055`), toutes sur le même modèle (tube, stabilité, délai d'ajout, refus…) ;
+- 26 procédures (`LG-PRE-011` à `036`) : centrifugation, hémocultures, pédiatrie, cathéter, urgences, tableaux, glossaire, FAQ ;
+- 7 documents qualité/organisation hors sujet (`LG-QUA`, `LG-ADM`) ;
+- 2 anciennes versions **archivées** aux valeurs périmées (`LG-ARC`) : piège volontaire.
+
+Regénérer : `python corpus/generer_corpus.py`. Évaluer : `python evaluation.py --corpus` (`--detail` pour chaque question).
+Les questions sur les nouveaux documents sont dans `corpus/questions_corpus.py` (69 avec réponse, 12 sans réponse, 4 pièges « archive »).

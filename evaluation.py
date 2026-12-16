@@ -19,6 +19,8 @@ Usage :
     python evaluation.py --comparer      # compare bm25 / hybride / hybride+rerank
     python evaluation.py --detail        # affiche chaque question
     python evaluation.py --controle      # jeu de contrôle seul (--tout : les deux)
+    python evaluation.py --corpus        # corpus de 100 PDF (corpus/pdf) : jeu d'origine
+                                         # + questions sur les nouveaux documents
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ from eval_questions import CONTROLE, QUESTIONS
 from rag import MODES_RECHERCHE, Index, repondre_hors_ligne, sans_accents
 
 DOCS = Path(__file__).parent / "docs"
+CORPUS = Path(__file__).parent / "corpus" / "pdf"     # 100 PDF fictifs (corpus/generer_corpus.py)
 
 
 def _norm(s: str) -> str:
@@ -36,6 +39,9 @@ def _norm(s: str) -> str:
 
 
 def _bon(p, attendu) -> bool:
+    """attendu : (doc, début de section) ou liste de sources acceptables."""
+    if isinstance(attendu, list):
+        return any(_bon(p, a) for a in attendu)
     doc, section = attendu
     return p.doc == doc and p.section.startswith(section)
 
@@ -43,10 +49,14 @@ def _bon(p, attendu) -> bool:
 def evaluer(index: Index, mode: str, detail: bool = False, questions=QUESTIONS) -> dict:
     textes = [_norm(p.texte) for p in index.passages]
     m = dict(top1=0, top3=0, rr=0.0, n_rep=0, justes=0, cote=0, manquees=0,
-             n_abs=0, abstentions=0, inventions=0, extraits=0, fideles=0)
+             n_abs=0, abstentions=0, inventions=0, extraits=0, fideles=0,
+             n_piege=0, archives=0)
     for item in questions:
         q, attendu = item["q"], item["attendu"]
         r = repondre_hors_ligne(index, q, mode=mode)
+        if item.get("piege"):
+            m["n_piege"] += 1
+            m["archives"] += any(x["doc"].startswith("LG-ARC-") for x in r.get("sources", []))
         for e in r.get("extraits", []):
             m["extraits"] += 1
             m["fideles"] += any(_norm(e["texte"]) in t for t in textes)
@@ -95,12 +105,42 @@ def afficher(mode: str, m: dict) -> None:
     print(f"  « Je ne sais pas » OK   {pct(m['abstentions'], a)}   ({m['abstentions']}/{a})")
     print(f"  Inventions              {pct(m['inventions'], a)}   ({m['inventions']}/{a})")
     print(f"  Fidélité aux sources    {pct(m['fideles'], m['extraits'])}")
+    if m["n_piege"]:
+        print(f"  Cite une version archivée {m['archives']}/{m['n_piege']} questions piège")
+
+
+def _jeux_corpus() -> dict:
+    sys.path.insert(0, str(CORPUS.parent))
+    from questions_corpus import ANCIENNES_SOURCES_EN_PLUS, QUESTIONS_CORPUS
+
+    def elargir(questions):
+        res = []
+        for item in questions:
+            extra = ANCIENNES_SOURCES_EN_PLUS.get(item["q"])
+            if extra and item["attendu"] is not None:
+                item = {**item, "attendu": [item["attendu"], *extra]}
+            res.append(item)
+        return res
+    return {"principal (100 docs)": elargir(QUESTIONS), "contrôle (100 docs)": elargir(CONTROLE),
+            "nouveaux documents": QUESTIONS_CORPUS}
 
 
 def main(argv: list[str]) -> int:
-    index = Index(DOCS)
+    corpus = "--corpus" in argv
+    index = Index(CORPUS if corpus else DOCS)
     detail = "--detail" in argv
     modes = MODES_RECHERCHE if "--comparer" in argv else [None]
+    if corpus:
+        jeux = _jeux_corpus()
+        for nom_jeu, questions in jeux.items():
+            print(f"\n##### Jeu {nom_jeu} : {len(questions)} questions "
+                  f"({sum(1 for x in questions if x['attendu'] is None)} sans réponse dans les documents)")
+            for mode in modes:
+                nom = mode or index.mode
+                if detail:
+                    print(f"\n--- {nom} ---")
+                afficher(nom, evaluer(index, nom, detail, questions))
+        return 0
     jeux = {"principal": QUESTIONS, "contrôle": CONTROLE}
     if "--controle" not in argv and "--tout" not in argv:
         del jeux["contrôle"]
