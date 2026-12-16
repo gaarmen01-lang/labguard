@@ -1,0 +1,121 @@
+"""Évaluation automatique de Labguard (inspirée de Ragas).
+
+Mesure, sur le jeu de questions d'eval_questions.py :
+
+Recherche (questions dont la réponse existe)
+- Top 1 / Top 3 : le bon passage est-il classé 1er / dans les 3 premiers ?
+- MRR : rang moyen du bon passage (1 = toujours 1er ; 0,5 = en moyenne 2e).
+
+Réponse (mode hors ligne, sans clé API)
+- Réponses justes : l'info existe, le chatbot répond et le fait clé est dans la réponse.
+- Réponses à côté : le chatbot répond, mais sans le fait clé.
+- Réponses manquées : l'info existe, mais le chatbot dit ne pas la trouver.
+- « Je ne sais pas » corrects : l'info n'existe pas et le chatbot le dit.
+- Inventions : l'info n'existe pas mais le chatbot affiche quand même une réponse.
+- Fidélité aux sources : part des extraits affichés qui sont mot pour mot dans les PDF.
+
+Usage :
+    python evaluation.py                 # mode de recherche par défaut
+    python evaluation.py --comparer      # compare bm25 / hybride / hybride+rerank
+    python evaluation.py --detail        # affiche chaque question
+    python evaluation.py --controle      # jeu de contrôle seul (--tout : les deux)
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from eval_questions import CONTROLE, QUESTIONS
+from rag import MODES_RECHERCHE, Index, repondre_hors_ligne, sans_accents
+
+DOCS = Path(__file__).parent / "docs"
+
+
+def _norm(s: str) -> str:
+    return " ".join(sans_accents(s.lower()).replace("’", "'").split())
+
+
+def _bon(p, attendu) -> bool:
+    doc, section = attendu
+    return p.doc == doc and p.section.startswith(section)
+
+
+def evaluer(index: Index, mode: str, detail: bool = False, questions=QUESTIONS) -> dict:
+    textes = [_norm(p.texte) for p in index.passages]
+    m = dict(top1=0, top3=0, rr=0.0, n_rep=0, justes=0, cote=0, manquees=0,
+             n_abs=0, abstentions=0, inventions=0, extraits=0, fideles=0)
+    for item in questions:
+        q, attendu = item["q"], item["attendu"]
+        r = repondre_hors_ligne(index, q, mode=mode)
+        for e in r.get("extraits", []):
+            m["extraits"] += 1
+            m["fideles"] += any(_norm(e["texte"]) in t for t in textes)
+        if attendu is None:
+            m["n_abs"] += 1
+            ok = not r["trouve"]
+            m["abstentions"] += ok
+            m["inventions"] += not ok
+            etat = "OK  " if ok else "INVENTE"
+        else:
+            m["n_rep"] += 1
+            res = index.chercher(q, k=6, mode=mode)
+            rang = next((i for i, (_, p) in enumerate(res, 1) if _bon(p, attendu)), None)
+            if rang:
+                m["top1"] += rang == 1
+                m["top3"] += rang <= 3
+                m["rr"] += 1 / rang
+            if not r["trouve"]:
+                m["manquees"] += 1
+                etat = "MANQUÉE"
+            elif _norm(item["fait"]) in _norm(r["reponse"]):
+                m["justes"] += 1
+                etat = "OK  "
+            else:
+                m["cote"] += 1
+                etat = "À CÔTÉ"
+            etat += f" (rang {rang or '-'})"
+        if detail:
+            print(f"  {etat:<16} {q}")
+            if etat.startswith(("À CÔTÉ", "INVENTE")):
+                for e in r.get("extraits", []):
+                    print(f"{'':20}↳ {e['texte'][:110]}")
+    return m
+
+
+def afficher(mode: str, m: dict) -> None:
+    n, a = m["n_rep"], m["n_abs"]
+    pct = lambda x, d: f"{100 * x / d:5.1f} %" if d else "  -  "
+    print(f"\n=== Recherche : {mode} ===")
+    print(f"  Top 1                   {pct(m['top1'], n)}   ({m['top1']}/{n})")
+    print(f"  Top 3                   {pct(m['top3'], n)}   ({m['top3']}/{n})")
+    print(f"  MRR                     {m['rr'] / n:6.3f}")
+    print(f"  Réponses justes         {pct(m['justes'], n)}   ({m['justes']}/{n})")
+    print(f"  Réponses à côté         {pct(m['cote'], n)}   ({m['cote']}/{n})")
+    print(f"  Réponses manquées       {pct(m['manquees'], n)}   ({m['manquees']}/{n})")
+    print(f"  « Je ne sais pas » OK   {pct(m['abstentions'], a)}   ({m['abstentions']}/{a})")
+    print(f"  Inventions              {pct(m['inventions'], a)}   ({m['inventions']}/{a})")
+    print(f"  Fidélité aux sources    {pct(m['fideles'], m['extraits'])}")
+
+
+def main(argv: list[str]) -> int:
+    index = Index(DOCS)
+    detail = "--detail" in argv
+    modes = MODES_RECHERCHE if "--comparer" in argv else [None]
+    jeux = {"principal": QUESTIONS, "contrôle": CONTROLE}
+    if "--controle" not in argv and "--tout" not in argv:
+        del jeux["contrôle"]
+    if "--controle" in argv:
+        del jeux["principal"]
+    for nom_jeu, questions in jeux.items():
+        print(f"\n##### Jeu {nom_jeu} : {len(questions)} questions "
+              f"({sum(1 for x in questions if x['attendu'] is None)} sans réponse dans les documents)")
+        for mode in modes:
+            nom = mode or index.mode
+            if detail:
+                print(f"\n--- {nom} ---")
+            afficher(nom, evaluer(index, nom, detail, questions))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

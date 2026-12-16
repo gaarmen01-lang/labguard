@@ -22,6 +22,8 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
+MODES_RECHERCHE = ["bm25", "hybride", "hybride+rerank"]
+
 PAS_TROUVE = "Je ne trouve pas l'information dans les documents du laboratoire."
 
 # --------------------------------------------------------------------------
@@ -72,7 +74,26 @@ SYNONYMES = {
     "glycemie": ["glucose"],
     "sucre": ["glucose"],
     "inr": ["tp"],
+    "rajout": ["ajout"],
+    "frigo": ["refrigerer"],
+    "refrigerateur": ["refrigerer"],
+    "plaquettes": ["plaquettaire", "thrombopenie"],
+    "centrifuger": ["centrifugation"],
 }
+
+# Mots courants de la langue (verbes, temps, quantités) : s'ils sont absents des
+# documents, ce n'est pas une raison de répondre « je ne trouve pas ».
+# Un mot technique absent (ex. « procalcitonine ») bloque toujours la réponse.
+MOTS_COURANTS = set("""
+peux peut pouvez pourrait pourrais puis passe passer passent mettre met mets mis garder garde gardent
+rendre rend rendu rendus jeter jette jete tenir tient tiennent remplir rempli remplie retourner
+retourne voyager voyage aller va vont venir vient voir dire donner donne prendre prend pris laisser
+laisse recevoir reçoit arriver arrive rester reste trouver trouve doser dose dosee mesurer mesure
+envoie envoye utiliser sert servir changer marche hier aujourd aujourdhui demain veille matin soir nuit
+jusqu plein pleine vide permis permise accepter refuse temps max maximum maxi minimum mini limite bout fin debut plus moins trop assez beaucoup peu basse basses
+bas haut haute hautes eleve elevee eleves elevees gros grosse petit petite quelqu quelque chose
+truc fois ok okay oui non vrai faux bien mal mauvais mauvaise bonne pareil meme comme sinon
+""".split())
 
 
 def sans_accents(s: str) -> str:
@@ -104,6 +125,23 @@ def termes(texte: str, avec_synonymes: bool = False) -> list[str]:
                 extra.extend(syns)
         bruts += extra
     return [racine(m) for m in bruts]
+
+
+COMPOSES = re.compile(r"\b(?:vitamines?|facteurs?|hepatites?|anti)\s+[a-z0-9]{1,4}\b")
+
+
+def _trigrammes(mot: str) -> set[str]:
+    m = f"#{mot}#"
+    return {m[i:i + 3] for i in range(len(m) - 2)}
+
+
+def _prefixe_commun(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 # --------------------------------------------------------------------------
@@ -179,7 +217,100 @@ def decouper_phrases(texte: str) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# Index BM25
+# Recherche « par sens » (vecteurs)
+# --------------------------------------------------------------------------
+class VecteursLocaux:
+    """Vecteurs de fragments de mots (3 à 5 lettres), sans modèle ni service externe.
+
+    Rapproche les formes d'un même mot (« centrifuger » / « centrifugation »,
+    « plaquettes » / « plaquettaire ») et tolère les fautes de frappe. Ce n'est
+    pas une vraie compréhension du sens : pour cela, voir VecteursVoyage.
+    """
+    nom = "fragments de mots (local)"
+
+    def __init__(self, textes: list[str]):
+        sacs = [self._fragments(t) for t in textes]
+        n = len(sacs)
+        df = Counter(g for sac in sacs for g in sac)
+        self.idf = {g: math.log((1 + n) / (1 + c)) + 1 for g, c in df.items()}
+        self.vecs = [self._vecteur(sac) for sac in sacs]
+
+    @staticmethod
+    def _fragments(texte: str) -> Counter:
+        sac: Counter = Counter()
+        for m in mots(texte):
+            if m in STOPWORDS:
+                continue
+            m = f" {m} "
+            for n in (3, 4, 5):
+                sac.update(m[i:i + n] for i in range(max(len(m) - n + 1, 1)))
+        return sac
+
+    def _vecteur(self, sac: Counter) -> dict[str, float]:
+        v = {g: (1 + math.log(c)) * self.idf.get(g, 0) for g, c in sac.items()}
+        norme = math.sqrt(sum(x * x for x in v.values())) or 1.0
+        return {g: x / norme for g, x in v.items() if x}
+
+    def similarites(self, question: str) -> list[float]:
+        q = self._vecteur(self._fragments(question))
+        return [sum(x * v.get(g, 0.0) for g, x in q.items()) for v in self.vecs]
+
+
+class VecteursVoyage:
+    """Vrais vecteurs sémantiques (embeddings) via l'API Voyage AI, si VOYAGE_API_KEY existe.
+
+    Les vecteurs des passages sont gardés en mémoire (par texte) pour ne payer
+    qu'une fois par passage et par instance.
+    """
+    nom = "Voyage AI"
+    _cache: dict[str, list[float]] = {}
+
+    def __init__(self, textes: list[str]):
+        manquants = [t for t in dict.fromkeys(textes) if t not in self._cache]
+        for i in range(0, len(manquants), 64):
+            lot = manquants[i:i + 64]
+            for t, v in zip(lot, _voyage("embeddings", {"input": lot, "input_type": "document",
+                                                         "model": _modele_voyage()})):
+                self._cache[t] = v
+        self.vecs = [self._cache[t] for t in textes]
+
+    def similarites(self, question: str) -> list[float]:
+        (q,) = _voyage("embeddings", {"input": [question], "input_type": "query",
+                                       "model": _modele_voyage()})
+        return [sum(a * b for a, b in zip(q, v)) for v in self.vecs]
+
+
+def _modele_voyage() -> str:
+    return os.environ.get("LABGUARD_VOYAGE_MODELE", "voyage-4")
+
+
+def _voyage(route: str, corps: dict):
+    """Appel minimal à l'API Voyage (sans dépendance). Lève une exception en cas d'échec."""
+    import json
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"https://api.voyageai.com/v1/{route}", data=json.dumps(corps).encode(),
+        headers={"Authorization": f"Bearer {os.environ['VOYAGE_API_KEY']}",
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.load(r)["data"]
+    if route == "embeddings":
+        return [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
+    return data
+
+
+def _fusion_rrf(classements: list[list[int]], k: int = 60) -> dict[int, float]:
+    """Reciprocal Rank Fusion : additionne 1/(k + rang) de chaque classement."""
+    scores: dict[int, float] = {}
+    for classement in classements:
+        for rang, i in enumerate(classement, start=1):
+            scores[i] = scores.get(i, 0.0) + 1 / (k + rang)
+    return scores
+
+
+# --------------------------------------------------------------------------
+# Index : BM25 (mots exacts) + vecteurs (formes proches / sens) + reranking
 # --------------------------------------------------------------------------
 class Index:
     def __init__(self, source: Path | list[Passage]):
@@ -190,14 +321,67 @@ class Index:
                 self.passages.extend(lire_pdf(pdf))
         else:
             self.passages = list(source)
-        self.docs_termes = [termes(f"{p.titre} {p.section} {p.texte}") for p in self.passages]
+        textes = [f"{p.titre} {p.section} {p.texte}" for p in self.passages]
+        self.docs_termes = [termes(t) for t in textes]
         self.vocab = set(t for d in self.docs_termes for t in d)
+        self.formes = set(m for t in textes for m in mots(t))  # mots tels qu'écrits (sans accents)
+        self.textes_norm = [" ".join(mots(t)) for t in textes]
         n = len(self.docs_termes)
         df = Counter(t for d in self.docs_termes for t in set(d))
         self.idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
         self.avgdl = sum(len(d) for d in self.docs_termes) / max(n, 1)
         self.tf = [Counter(d) for d in self.docs_termes]
+        # Par défaut : hybride + reranking si de vrais vecteurs sémantiques sont disponibles
+        # (clé Voyage). Sans clé, BM25 seul : sur nos questions de test, les vecteurs
+        # locaux n'apportent rien de plus (voir evaluation.py --comparer).
+        defaut = "hybride+rerank" if os.environ.get("VOYAGE_API_KEY") else "bm25"
+        self.mode = os.environ.get("LABGUARD_RECHERCHE", defaut)
+        if self.mode not in MODES_RECHERCHE:
+            self.mode = defaut
+        self.vecteurs = VecteursLocaux(textes)
+        self.avertissement = ""
+        if os.environ.get("VOYAGE_API_KEY") and self.passages and self.mode != "bm25":
+            try:
+                self.vecteurs = VecteursVoyage(textes)
+            except Exception as e:  # service indisponible : on garde les vecteurs locaux
+                self.avertissement = f"Voyage AI indisponible ({type(e).__name__})"
 
+    # ---- correction des mots inconnus (fautes, autres formes du même mot) ----
+    def corriger_mot(self, m: str) -> str | None:
+        """Forme des documents la plus proche d'un mot de la question, ou None."""
+        if m in self.formes or racine(m) in self.vocab:
+            return m
+        if len(m) < 4 or m.isdigit():
+            return None
+        tm, meilleur, score_max = _trigrammes(m), None, 0.0
+        for f in self.formes:
+            if len(f) < 4:
+                continue
+            k = _prefixe_commun(m, f)
+            if k >= max(4, len(m) - 3):  # même début : autre forme du mot (coag → coagulation)
+                score = 0.7 + k / 100
+            elif m[0] == f[0]:  # faute de frappe : trigrammes en commun (potasium → potassium)
+                tf = _trigrammes(f)
+                score = 2 * len(tm & tf) / (len(tm) + len(tf))
+            else:
+                continue
+            if score > score_max:
+                meilleur, score_max = f, score
+        return meilleur if score_max >= 0.6 else None
+
+    def reecrire(self, question: str) -> str:
+        """Ajoute à la question la forme corrigée de ses mots inconnus des documents."""
+        ajouts = []
+        for m in dict.fromkeys(mots(question)):
+            if (m in STOPWORDS or m in self.formes or m in MOTS_QUESTION
+                    or m in MOTS_COURANTS):
+                continue
+            c = self.corriger_mot(m)
+            if c and c != m:
+                ajouts.append(c)
+        return f"{question} {' '.join(ajouts)}" if ajouts else question
+
+    # ---- recherche ----
     def score(self, q: list[str], i: int, k1=1.4, b=0.75) -> float:
         tf, dl, s = self.tf[i], len(self.docs_termes[i]), 0.0
         for t in set(q):
@@ -206,22 +390,80 @@ class Index:
                 s += self.idf[t] * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / self.avgdl))
         return s
 
-    def chercher(self, question: str, k: int = 4) -> list[tuple[float, Passage]]:
+    def chercher(self, question: str, k: int = 4, mode: str | None = None) -> list[tuple[float, Passage]]:
+        """Passages les plus pertinents, avec leur score BM25 (0 si trouvé seulement par les vecteurs).
+
+        mode : « bm25 » (mots exacts), « hybride » (BM25 + vecteurs, fusion RRF),
+        « hybride+rerank » (hybride, puis les 10 premiers sont re-triés finement).
+        """
+        mode = mode or self.mode
+        question = self.reecrire(question)
         q = termes(question, avec_synonymes=True)
-        res = sorted(((self.score(q, i), p) for i, p in enumerate(self.passages)),
-                     key=lambda x: -x[0])
-        return [(s, p) for s, p in res[:k] if s > 0]
+        bm25 = [self.score(q, i) for i in range(len(self.passages))]
+        ordre_bm25 = [i for i in sorted(range(len(bm25)), key=lambda i: -bm25[i]) if bm25[i] > 0]
+        if mode == "bm25":
+            return [(bm25[i], self.passages[i]) for i in ordre_bm25[:k]]
+
+        try:
+            sims = self.vecteurs.similarites(question)
+        except Exception:  # API de vecteurs en panne : vecteurs locaux
+            sims = VecteursLocaux([f"{p.titre} {p.section} {p.texte}" for p in self.passages]
+                                  ).similarites(question)
+        ordre_vec = [i for i in sorted(range(len(sims)), key=lambda i: -sims[i])[:20] if sims[i] > 0]
+        fusion = _fusion_rrf([ordre_bm25, ordre_vec])
+        ordre = sorted(fusion, key=lambda i: -fusion[i])
+        if mode == "hybride+rerank":
+            ordre = self.reranker(question, ordre[:10], fusion) + ordre[10:]
+        return [(bm25[i], self.passages[i]) for i in ordre[:k]]
+
+    def reranker(self, question: str, candidats: list[int], fusion: dict[int, float]) -> list[int]:
+        """Re-trie les candidats en lisant chaque passage en entier.
+
+        Avec VOYAGE_API_KEY : modèle de reranking Voyage (lit question + passage ensemble).
+        Sinon : score local = part des mots importants de la question présents dans le
+        passage + pertinence de sa meilleure phrase + (un peu) le classement hybride.
+        """
+        if os.environ.get("VOYAGE_API_KEY") and candidats:
+            try:
+                data = _voyage("rerank", {
+                    "query": question, "model": os.environ.get("LABGUARD_VOYAGE_RERANK", "rerank-2.5"),
+                    "documents": [self.passages[i].source + "\n" + self.passages[i].texte for i in candidats]})
+                return [candidats[d["index"]] for d in sorted(data, key=lambda d: -d["relevance_score"])]
+            except Exception:
+                pass  # repli sur le reranking local
+        q = set(termes(question, avec_synonymes=True))
+        poids_q = sum(self.idf.get(x, 0) for x in q if x in self.vocab) or 1.0
+        duree = bool(DUREE_Q.search(sans_accents(question.lower())))
+        f_max = max((fusion[i] for i in candidats), default=1.0)
+
+        def note(i: int) -> float:
+            p = self.passages[i]
+            phrases = [score_phrase(ph, p, q, self.idf) * (1.3 if duree and DUREE_P.search(ph) else 1)
+                       for ph in p.phrases] or [0.0]
+            return (couverture(self, question, p) + min(max(phrases) / poids_q, 1.0)
+                    + 0.5 * fusion[i] / f_max)
+
+        return sorted(candidats, key=lambda i: -note(i))
 
     def document(self, code: str) -> list[Passage]:
         return [p for p in self.passages if p.doc == code]
 
     def termes_inconnus(self, question: str) -> list[str]:
-        """Mots de contenu de la question absents de tous les documents."""
+        """Mots de contenu de la question absents de tous les documents (même corrigés)."""
         inconnus = []
+        # Nom composé d'une lettre ou d'un code court : « vitamine D », « facteur VIII »,
+        # « hépatite E ». « vitamine » existe dans les documents, mais pas « vitamine D ».
+        norm = " ".join(mots(question))
+        for m in COMPOSES.finditer(norm):
+            if not any(re.search(rf"\b{re.escape(m.group(0))}\b", t) for t in self.textes_norm):
+                inconnus.append(m.group(0))
         for m in mots(question):
-            if m in STOPWORDS or m in MOTS_QUESTION or m.isdigit() or len(m) < 3:
+            if (m in STOPWORDS or m in MOTS_QUESTION or m in MOTS_COURANTS or m.isdigit()
+                    or len(m) < 3):
                 continue
-            if racine(m) not in self.vocab:
+            if any(racine(s) in self.vocab for s in SYNONYMES.get(m, [])):
+                continue
+            if self.corriger_mot(m) is None:
                 inconnus.append(m)
         return inconnus
 
@@ -237,6 +479,8 @@ def score_phrase(phrase: str, p: Passage, q: set[str], idf: dict) -> float:
 
 
 DUREE_Q = re.compile(r"delai|combien de temps|stabilit|conserv|jours?\b|heures?\b|encore", re.I)
+# Question qui demande explicitement une durée (« combien de temps », « jusqu'à quand »…)
+DEMANDE_DUREE = re.compile(r"combien de temps|jusqu.?a quand|stabilit|conserv", re.I)
 DUREE_P = re.compile(r"\d+\s*(heures?|jours?|minutes?|h\b)", re.I)
 
 
@@ -245,8 +489,10 @@ def couverture(index: Index, question: str, p: Passage) -> float:
     t_passage = set(termes(f"{p.titre} {p.section} {p.texte}"))
     total = couvert = 0.0
     for m in set(mots(question)):
-        if m in STOPWORDS or m in MOTS_QUESTION or m.isdigit() or len(m) < 2:
+        if (m in STOPWORDS or m in MOTS_QUESTION or m in MOTS_COURANTS or m.isdigit()
+                or len(m) < 2):
             continue
+        m = index.corriger_mot(m) or m  # faute de frappe ou autre forme du mot
         alts = {racine(m)} | {racine(x) for x in SYNONYMES.get(m, [])}
         poids = max(index.idf.get(a, 0) for a in alts) or 1.0
         total += poids
@@ -265,14 +511,14 @@ def _source(num: int, p: Passage, surligner: list[str]) -> dict:
             "page": p.page, "surligner": surligner, "libelle": p.source}
 
 
-def repondre_hors_ligne(index: Index, question: str) -> dict:
+def repondre_hors_ligne(index: Index, question: str, mode: str | None = None) -> dict:
     inconnus = index.termes_inconnus(question)
-    resultats = index.chercher(question)
+    resultats = index.chercher(question, mode=mode)
     if inconnus or not resultats:
         detail = f" Termes introuvables : {', '.join(inconnus)}." if inconnus else ""
         return _absent("hors ligne", detail)
 
-    q = set(termes(question, avec_synonymes=True))
+    q = set(termes(index.reecrire(question), avec_synonymes=True))
     duree = bool(DUREE_Q.search(sans_accents(question.lower())))
     candidats = []
     for s, p in resultats:
@@ -293,6 +539,10 @@ def repondre_hors_ligne(index: Index, question: str) -> dict:
         return _absent("hors ligne")
 
     retenus = [c for c in candidats if c[0] >= 0.6 * meilleur][:3]
+    # Question sur un délai, mais aucun extrait retenu ne donne de durée : ne pas répondre à côté
+    if DEMANDE_DUREE.search(sans_accents(question.lower())) and not any(DUREE_P.search(ph) and couverture(index, question, p) >= 0.6
+                         for _, ph, p in retenus):
+        return _absent("hors ligne")
     # Une source numérotée par section ; ses phrases retenues seront surlignées
     nums: dict[int, int] = {}
     sources: list[dict] = []

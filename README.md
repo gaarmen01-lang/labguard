@@ -67,13 +67,14 @@ En mode Claude, la question et les passages trouvés sont envoyés à l'API Anth
 ## Fichiers
 - `generate_docs.py` : crée les 10 PDF fictifs dans `docs/` (déjà générés ; nécessite `pip install -r requirements-dev.txt`).
 - `api/index.py`, `vercel.json` : déploiement Vercel.
-- `rag.py` : lecture des PDF, découpage par section, recherche (BM25), réponse.
+- `rag.py` : lecture des PDF, découpage par section, recherche (BM25, hybride, reranking), réponse.
 - `app.py` : serveur web (bibliothèque standard Python) et espace admin.
 - `stockage.py` : stockage des documents ajoutés (Vercel Blob ou dossier local).
 - `static/index.html` : interface (thème sombre) : chat à gauche, et à droite la page du document
   source avec le passage surligné. Cliquer sur une réponse ou sur un numéro [1], [2] change la source affichée.
 - `designs/` : les 3 maquettes proposées (le design 3 a été retenu).
 - `test_questions.py` : 12 questions de test (dont 4 sans réponse dans les documents).
+- `evaluation.py`, `eval_questions.py` : évaluation automatique (73 questions, voir plus bas).
 
 ## Ajouter ses propres documents
 Déposer des PDF dans `docs/` et relancer. Le découpage suppose des titres de section
@@ -83,3 +84,22 @@ numérotés (« 1. Objet », « 2. Tubes… »). Les PDF scannés (images) ne so
 - Il ne fait pas de déduction : « tube rempli à moitié » ne sera pas rapproché de « au moins 90 % ».
 - Un mot présent dans un autre contexte peut produire des extraits hors sujet
   (ex. « lithium » trouvé dans « héparine de lithium »). Les extraits sont affichés bruts, à lire.
+
+## Recherche et évaluation
+
+**Recherche.** Trois modes (variable `LABGUARD_RECHERCHE`) :
+
+| Mode | Ce qu'il fait |
+|---|---|
+| `bm25` | Mots exacts (BM25), avec synonymes du labo et correction des fautes (« potasium » → potassium, « coag » → coagulation). Défaut sans clé Voyage. |
+| `hybride` | BM25 + recherche par vecteurs, fusionnés (Reciprocal Rank Fusion). |
+| `hybride+rerank` | Hybride, puis les 10 meilleurs passages sont re-triés en les lisant en entier. Défaut si `VOYAGE_API_KEY` existe. |
+
+Les vecteurs sont de vrais vecteurs sémantiques (Voyage AI, `voyage-4`) si `VOYAGE_API_KEY` est définie, et le
+reranking utilise alors `rerank-2.5`. Sans clé, des vecteurs locaux (fragments de mots) et un reranking local
+sont utilisés ; ils n'améliorent pas les résultats sur nos questions, d'où le défaut `bm25`.
+En cas de panne de Voyage, le site repasse automatiquement en local.
+
+**Évaluation.** `python evaluation.py --tout --comparer` mesure, pour chaque mode : le rang du bon passage
+(Top 1, Top 3, MRR), les réponses justes / à côté / manquées, les « je ne sais pas » corrects, les inventions
+et la fidélité des extraits aux PDF. Deux jeux : principal (47 questions) et contrôle (26 questions).
