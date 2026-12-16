@@ -265,28 +265,85 @@ class VecteursLocaux:
         return [sum(x * v.get(g, 0.0) for g, x in q.items()) for v in self.vecs]
 
 
+class VoyageIncomplet(Exception):
+    """Tous les passages n'ont pas encore leur vecteur (limite de débit, délai dépassé…)."""
+
+    def __init__(self, faits: int, total: int, cause: str):
+        super().__init__(f"{faits}/{total} ({cause})")
+        self.faits, self.total, self.cause = faits, total, cause
+
+
 class VecteursVoyage:
     """Vrais vecteurs sémantiques (embeddings) via l'API Voyage AI, si VOYAGE_API_KEY existe.
 
-    Les vecteurs des passages sont gardés en mémoire (par texte) pour ne payer
-    qu'une fois par passage et par instance.
+    Les vecteurs des passages sont gardés en cache (clé : modèle + empreinte du texte).
+    Le cache peut être sauvegardé (exporter) puis rechargé (charger) au démarrage
+    suivant : le site ne recalcule alors que les passages nouveaux ou modifiés.
+    Le calcul s'arrête au bout de BUDGET secondes ou à la première erreur (ex. limite
+    de débit) ; les vecteurs déjà obtenus sont gardés et le calcul reprend plus tard.
     """
     nom = "Voyage AI"
+    BUDGET = 15.0
     _cache: dict[str, list[float]] = {}
+    modifie = False  # des vecteurs ont été calculés depuis le dernier export
 
     def __init__(self, textes: list[str]):
-        manquants = [t for t in dict.fromkeys(textes) if t not in self._cache]
+        import hashlib
+        import time
+
+        modele = _modele_voyage()
+        cles = [f"{modele}:{hashlib.sha1(t.encode()).hexdigest()}" for t in textes]
+        manquants = [(c, t) for c, t in dict(zip(cles, textes)).items() if c not in self._cache]
+        debut = time.time()
         for i in range(0, len(manquants), 64):
+            if time.time() - debut > self.BUDGET:
+                raise VoyageIncomplet(len(set(cles)) - len(manquants) + i, len(set(cles)), "temps écoulé")
             lot = manquants[i:i + 64]
-            for t, v in zip(lot, _voyage("embeddings", {"input": lot, "input_type": "document",
-                                                         "model": _modele_voyage()})):
-                self._cache[t] = v
-        self.vecs = [self._cache[t] for t in textes]
+            try:
+                vecs = _voyage("embeddings", {"input": [t for _, t in lot], "input_type": "document",
+                                              "model": modele})
+            except Exception as e:
+                raise VoyageIncomplet(len(set(cles)) - len(manquants) + i, len(set(cles)),
+                                      _cause(e)) from e
+            for (c, _), v in zip(lot, vecs):
+                VecteursVoyage._cache[c] = v
+            VecteursVoyage.modifie = True
+        self.vecs = [self._cache[c] for c in cles]
 
     def similarites(self, question: str) -> list[float]:
         (q,) = _voyage("embeddings", {"input": [question], "input_type": "query",
                                        "model": _modele_voyage()})
         return [sum(a * b for a, b in zip(q, v)) for v in self.vecs]
+
+    # ---- sauvegarde compacte du cache (demi-précision, base64) ----
+    @classmethod
+    def exporter(cls) -> bytes:
+        import base64
+        import json
+        import struct
+        data = {c: base64.b64encode(struct.pack(f"<{len(v)}e", *v)).decode() for c, v in cls._cache.items()}
+        cls.modifie = False
+        return json.dumps({"format": 1, "vecteurs": data}).encode()
+
+    @classmethod
+    def charger(cls, contenu: bytes) -> int:
+        import base64
+        import json
+        import struct
+        data = json.loads(contenu).get("vecteurs", {})
+        for c, b in data.items():
+            raw = base64.b64decode(b)
+            cls._cache.setdefault(c, list(struct.unpack(f"<{len(raw) // 2}e", raw)))
+        return len(data)
+
+
+def _cause(e: Exception) -> str:
+    code = getattr(e, "code", None)
+    if code == 429:
+        return "limite de débit Voyage atteinte"
+    if code in (401, 403):
+        return "clé Voyage refusée"
+    return type(e).__name__
 
 
 def _modele_voyage() -> str:
@@ -377,11 +434,24 @@ class Index:
             self.mode = defaut
         self.vecteurs = VecteursLocaux(textes)
         self.avertissement = ""
+        self.progression_voyage: tuple[int, int] | None = None  # (passages faits, total)
+        self.repli = ""  # dernière recherche faite sans Voyage malgré la clé (et pourquoi)
         if os.environ.get("VOYAGE_API_KEY") and self.passages and self.mode != "bm25":
             try:
                 self.vecteurs = VecteursVoyage(textes)
-            except Exception as e:  # service indisponible : on garde les vecteurs locaux
-                self.avertissement = f"Voyage AI indisponible ({type(e).__name__})"
+                self.progression_voyage = (len(set(textes)), len(set(textes)))
+            except VoyageIncomplet as e:
+                self.progression_voyage = (e.faits, e.total)
+                self.avertissement = f"Voyage AI : vecteurs en cours de calcul ({e.faits}/{e.total}, {e.cause})"
+            except Exception as e:
+                self.avertissement = f"Voyage AI indisponible ({_cause(e)})"
+            if self.avertissement and "LABGUARD_RECHERCHE" not in os.environ:
+                # En attendant Voyage : BM25 seul, le meilleur mode sans vrais vecteurs
+                self.mode = "bm25"
+
+    @property
+    def voyage_actif(self) -> bool:
+        return isinstance(self.vecteurs, VecteursVoyage)
 
     # ---- correction des mots inconnus (fautes, autres formes du même mot) ----
     def corriger_mot(self, m: str) -> str | None:
@@ -443,9 +513,11 @@ class Index:
         if mode == "bm25":
             return [(bm25[i], self.passages[i]) for i in ordre_bm25[:k]]
 
+        self.repli = ""
         try:
             sims = self.vecteurs.similarites(question)
-        except Exception:  # API de vecteurs en panne : vecteurs locaux
+        except Exception as e:  # API de vecteurs en panne : vecteurs locaux
+            self.repli = f"vecteurs locaux ({_cause(e)})"
             sims = VecteursLocaux([f"{p.titre} {p.section} {p.texte}" for p in self.passages]
                                   ).similarites(question)
         ordre_vec = [i for i in sorted(range(len(sims)), key=lambda i: -sims[i])[:20] if sims[i] > 0]
@@ -468,8 +540,8 @@ class Index:
                     "query": question, "model": os.environ.get("LABGUARD_VOYAGE_RERANK", "rerank-3"),
                     "documents": [self.passages[i].source + "\n" + self.passages[i].texte for i in candidats]})
                 return [candidats[d["index"]] for d in sorted(data, key=lambda d: -d["relevance_score"])]
-            except Exception:
-                pass  # repli sur le reranking local
+            except Exception as e:  # repli sur le reranking local
+                self.repli = ", ".join(x for x in (self.repli, f"reranking local ({_cause(e)})") if x)
         q = set(termes(question, avec_synonymes=True))
         poids_q = sum(self.idf.get(x, 0) for x in q if x in self.vocab) or 1.0
         duree = bool(DUREE_Q.search(sans_accents(question.lower())))

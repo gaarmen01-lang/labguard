@@ -23,13 +23,14 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import stockage
-from rag import Index, Passage, claude_disponible, lire_pdf, repondre
+from rag import Index, Passage, VecteursVoyage, claude_disponible, lire_pdf, repondre
 
 RACINE = Path(__file__).parent
 EXEMPLES = RACINE / "corpus" / "pdf"  # 100 documents fictifs livrés avec le code (corpus de test)
 TAILLE_MAX = 4 * 1024 * 1024        # Vercel refuse les requêtes de plus de 4,5 Mo
 DUREE_SESSION = 8 * 3600            # une connexion admin dure 8 heures
 VERIF_STOCKAGE = 300                # secondes entre deux vérifications du stockage
+VECTEURS = "_vecteurs.json"         # cache des vecteurs Voyage AI (dans le stockage)
 
 
 # --------------------------------------------------------------------------
@@ -47,8 +48,44 @@ class Bibliotheque:
         self.version = None
         self.prochaine_verif = 0.0
         self.erreur_stockage = None
-        self.index = Index([p for ps in self.exemples.values() for p in ps])
+        self._charger_vecteurs()
+        self.index = self._index([p for ps in self.exemples.values() for p in ps])
         self.actualiser(force=True)
+
+    # ---- cache des vecteurs Voyage (fichier _vecteurs.json à côté des documents) ----
+    def _charger_vecteurs(self) -> None:
+        if not (os.environ.get("VOYAGE_API_KEY") and self.stock):
+            return
+        try:
+            VecteursVoyage.charger(self.stock.lire(VECTEURS))
+        except Exception:
+            pass  # pas encore de cache : les vecteurs seront calculés
+
+    def _index(self, passages: list[Passage]) -> Index:
+        index = Index(passages)
+        if VecteursVoyage.modifie and self.stock:
+            try:
+                self.stock.ecrire_donnees(VECTEURS, VecteursVoyage.exporter())
+            except Exception:
+                pass  # on réessaiera au prochain calcul
+        return index
+
+    def completer_vecteurs(self) -> Index:
+        """Relance le calcul des vecteurs Voyage manquants (il reprend là où il s'était arrêté)."""
+        with self.verrou:
+            p = self.index.progression_voyage
+            if os.environ.get("VOYAGE_API_KEY") and (p is None or p[0] < p[1]):
+                self.index = self._index(self.index.passages)
+        return self.index
+
+    def etat(self) -> dict:
+        i = self.index
+        return {"documents": len(self.exemples) + len(self.ajoutes), "sections": len(i.passages),
+                "mode": "Claude" if claude_disponible() else "hors ligne",
+                "recherche": f"{i.mode} · vecteurs : {i.vecteurs.nom}",
+                "voyage_cle": bool(os.environ.get("VOYAGE_API_KEY")),
+                "voyage_vecteurs": list(i.progression_voyage) if i.progression_voyage else None,
+                "avertissement": i.avertissement}
 
     def _appliquer(self, docs: dict) -> None:
         ajoutes, infos = {}, {}
@@ -59,7 +96,7 @@ class Bibliotheque:
             ajoutes[code] = [Passage(**p) for p in d.get("passages", [])]
             infos[code] = {"nom": nom, "taille": d.get("taille"), "date": d.get("date")}
         self.ajoutes, self.infos_ajoutes = ajoutes, infos
-        self.index = Index([p for ps in [*self.exemples.values(), *ajoutes.values()] for p in ps])
+        self.index = self._index([p for ps in [*self.exemples.values(), *ajoutes.values()] for p in ps])
 
     def _reconstruire(self) -> None:
         """Refait _index.json à partir des PDF présents (après un ajout ou une suppression)."""
@@ -174,6 +211,54 @@ def nom_valide(nom: str) -> str | None:
     return nom[:-4] + ".pdf"
 
 
+APPELS: dict[str, list[float]] = {}
+
+
+def _limite(nom: str, nombre: int, periode: float) -> bool:
+    """Vrai si l'appel est permis : au plus `nombre` appels par `periode` secondes (par instance)."""
+    maintenant = time.time()
+    recents = [t for t in APPELS.get(nom, []) if maintenant - t < periode]
+    if len(recents) >= nombre:
+        return False
+    APPELS[nom] = recents + [maintenant]
+    return True
+
+
+def _repondre_avec_etat(index: Index, question: str) -> dict:
+    rep = repondre(index, question)
+    # Recherche réellement utilisée (pour vérifier que Voyage AI est actif)
+    rep["recherche"] = f"{index.mode} · vecteurs : {index.vecteurs.nom}"
+    if index.repli:
+        rep["recherche"] += f" · repli : {index.repli}"
+    return rep
+
+
+def _evaluation(index: Index, params: dict) -> dict:
+    """Pose au site une tranche des questions de test et juge les réponses.
+
+    Paramètres : jeu = principal | controle | nouveaux, debut, n (20 au plus).
+    """
+    from evaluation import _jeux_corpus, juger
+    jeux = dict(zip(["principal", "controle", "nouveaux"], _jeux_corpus().values()))
+    questions = jeux.get(params.get("jeu", "nouveaux"))
+    if questions is None:
+        return {"erreur": f"jeu inconnu, choisir parmi {list(jeux)}"}
+    debut = max(int(params.get("debut", 0) or 0), 0)
+    n = min(max(int(params.get("n", 20) or 20), 1), 20)
+    resultats = []
+    for item in questions[debut:debut + n]:
+        r = _repondre_avec_etat(index, item["q"])
+        resultats.append({"q": item["q"], **juger(item, r), "recherche": r.get("recherche")})
+    from collections import Counter
+    bilan = dict(Counter(x["etat"] for x in resultats))
+    bilan["source1 correcte"] = sum(1 for x in resultats if x["source1"])
+    bilan["archive citée"] = sum(1 for x in resultats if x["archive"])
+    bilan["sans Voyage (repli)"] = sum(1 for x in resultats if "repli" in (x["recherche"] or ""))
+    return {"jeu": params.get("jeu", "nouveaux"), "total": len(questions), "debut": debut,
+            "suivant": debut + n if debut + n < len(questions) else None,
+            "recherche": BIB.etat()["recherche"], "bilan": bilan, "resultats": resultats}
+
+
 # --------------------------------------------------------------------------
 # Serveur HTTP
 # --------------------------------------------------------------------------
@@ -182,6 +267,11 @@ class Handler(BaseHTTPRequestHandler):
     def route(self) -> str:
         """Chemin demandé, sans paramètres de requête."""
         return unquote(urlsplit(self.path).path)
+
+    @property
+    def parametres(self) -> dict:
+        from urllib.parse import parse_qs
+        return {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
 
     def _send(self, code, body: bytes, ctype: str, entetes: dict | None = None):
         self.send_response(code)
@@ -225,6 +315,17 @@ class Handler(BaseHTTPRequestHandler):
         r = self.route
         if r in ("/", "/index.html"):
             return self._send(200, (RACINE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if r == "/api/etat":  # état public : nombre de documents, recherche utilisée, Voyage AI
+            return self._json(BIB.etat())
+        if r == "/api/voyage/indexer":  # reprend le calcul des vecteurs Voyage manquants
+            if not _limite("indexer", 6, 60):
+                return self._json({"erreur": "trop d'appels, réessaie dans une minute"}, 429)
+            BIB.completer_vecteurs()
+            return self._json(BIB.etat())
+        if r == "/api/evaluation":  # questions de test posées au site lui-même (voir evaluation.py)
+            if not _limite("evaluation", 40, 3600):
+                return self._json({"erreur": "trop d'appels, réessaie plus tard"}, 429)
+            return self._json(_evaluation(BIB.actualiser(), self.parametres))
         if r == "/api/admin/etat":
             return self._json({"configure": bool(_cle()), "connecte": self._admin()})
         if r == "/api/admin/documents":
@@ -270,13 +371,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"erreur": "requête invalide"}, 400)
             if not question:
                 return self._json({"erreur": "question vide"}, 400)
-            index = BIB.actualiser()
-            rep = repondre(index, question[:1000])
-            # Recherche réellement utilisée (pour vérifier que Voyage AI est actif)
-            rep["recherche"] = f"{index.mode} · vecteurs : {index.vecteurs.nom}"
-            if index.avertissement and not rep.get("avertissement"):
-                rep["avertissement"] = index.avertissement
-            return self._json(rep)
+            return self._json(_repondre_avec_etat(BIB.actualiser(), question[:1000]))
 
         if r == "/api/admin/connexion":
             if not _cle():

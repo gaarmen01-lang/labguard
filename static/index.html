@@ -326,10 +326,12 @@ async function chargerAdmin() {
   $("stats").innerHTML = "";
   $("stats").append(
     `${d.documents.length} documents (dont ${nbAjoutes} ajouté${nbAjoutes > 1 ? "s" : ""}) · ${d.sections} sections indexées · mode `,
-    el("em", null, d.mode), " · stockage : ", el("em", null, d.stockage || "aucun"));
+    el("em", null, d.mode), " · stockage : ", el("em", null, d.stockage || "aucun"),
+    " · recherche : ", el("em", null, d.recherche || "?"));
   const al = $("alerte");
   if (!d.stockage) { al.hidden = false; al.textContent = "Aucun stockage n'est configuré sur le serveur : l'ajout de documents est désactivé. Il faut relier un stockage Vercel Blob au projet."; }
   else if (d.erreur_stockage) { al.hidden = false; al.textContent = "Le stockage ne répond pas (" + d.erreur_stockage + "). La liste peut être incomplète."; }
+  else if (d.avertissement) { al.hidden = false; al.textContent = d.avertissement; }
   else al.hidden = true;
   $("depot").style.opacity = d.stockage ? 1 : .5;
 

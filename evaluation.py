@@ -46,6 +46,32 @@ def _bon(p, attendu) -> bool:
     return p.doc == doc and p.section.startswith(section)
 
 
+class _Source:  # passage minimal (doc, section) pour juger une source affichée
+    def __init__(self, doc, section):
+        self.doc, self.section = doc, section
+
+
+def juger(item: dict, r: dict) -> dict:
+    """Juge une réponse du chatbot (dict renvoyé par /api/ask) pour une question de test.
+
+    etat : OK, À CÔTÉ, MANQUÉE (l'info existe) ; ABSTENTION OK, INVENTION (elle n'existe pas).
+    """
+    sources = r.get("sources", [])
+    res = {"archive": any(s["doc"].startswith("LG-ARC-") for s in sources),
+           "source1": None}
+    if item["attendu"] is None:
+        res["etat"] = "ABSTENTION OK" if not r.get("trouve") else "INVENTION"
+        return res
+    res["source1"] = bool(sources) and _bon(_Source(sources[0]["doc"], sources[0]["section"]), item["attendu"])
+    if not r.get("trouve"):
+        res["etat"] = "MANQUÉE"
+    elif _norm(item["fait"]) in _norm(r.get("reponse", "")):
+        res["etat"] = "OK"
+    else:
+        res["etat"] = "À CÔTÉ"
+    return res
+
+
 def evaluer(index: Index, mode: str, detail: bool = False, questions=QUESTIONS) -> dict:
     textes = [_norm(p.texte) for p in index.passages]
     m = dict(top1=0, top3=0, rr=0.0, n_rep=0, justes=0, cote=0, manquees=0,

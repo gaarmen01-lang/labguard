@@ -15,7 +15,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "excludeFiles": "{designs/**,test_questions.py,generate_docs.py,requirements-dev.txt,evaluation.py,eval_questions.py,corpus/*.py,docs/**}"
+      "excludeFiles": "{designs/**,docs/**,test_questions.py,generate_docs.py,requirements-dev.txt,corpus/generer_corpus.py,corpus/fiches_analyses.py,corpus/procedures.py,corpus/evaluer_en_ligne.py}"
     }
   },
   "headers": [

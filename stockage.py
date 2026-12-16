@@ -58,6 +58,10 @@ class StockageLocal:
     def supprimer(self, nom: str) -> None:
         (self.dossier / nom).unlink(missing_ok=True)
 
+    def ecrire_donnees(self, nom: str, data: bytes) -> None:
+        """Fichier de travail (ex. cache des vecteurs), remplacé à chaque écriture."""
+        self.ecrire(nom, data)
+
 
 class StockageBlob:
     nom = "Vercel Blob (privé)"
@@ -96,6 +100,11 @@ class StockageBlob:
 
     def supprimer(self, nom: str) -> None:
         self.blob.delete_blob(PREFIXE + nom)
+
+    def ecrire_donnees(self, nom: str, data: bytes) -> None:
+        """Fichier de travail (ex. cache des vecteurs), remplacé à chaque écriture."""
+        self.blob.put_blob(PREFIXE + nom, data, access="private", content_type="application/json",
+                           allow_overwrite=True)
 
 
 def ouvrir(racine: Path):

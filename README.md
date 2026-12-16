@@ -98,8 +98,12 @@ numérotés (« 1. Objet », « 2. Tubes… »). Les PDF scannés (images) ne so
 Les vecteurs sont de vrais vecteurs sémantiques (Voyage AI, `voyage-4`) si `VOYAGE_API_KEY` est définie, et le
 reranking utilise alors `rerank-3`. La clé se crée dans MongoDB Atlas (AI Model APIs → Model API Keys) ;
 le code essaie `ai.mongodb.com` puis `api.voyageai.com` (anciennes clés). `LABGUARD_VOYAGE_URL` force l'adresse.
-La réponse de `/api/ask` indique la recherche utilisée (`recherche`). Pour mesurer le site en ligne :
-`python corpus/evaluer_en_ligne.py https://armeng-labguard.vercel.app`. Sans clé, des vecteurs locaux (fragments de mots) et un reranking local
+Les vecteurs des documents sont gardés dans le stockage (`_vecteurs.json`) : seuls les passages
+nouveaux sont recalculés. Si Voyage limite le débit (compte sans moyen de paiement), le calcul
+s'arrête, le site reste en BM25 et reprend au démarrage suivant ou via `/api/voyage/indexer`.
+`/api/etat` montre la recherche utilisée et la progression des vecteurs (aussi visible dans l'espace admin).
+Pour mesurer le site en ligne : `python corpus/evaluer_en_ligne.py https://armeng-labguard.vercel.app`
+(ou ouvrir `/api/evaluation?jeu=nouveaux&debut=0` : le site se pose les questions de test par 20). Sans clé, des vecteurs locaux (fragments de mots) et un reranking local
 sont utilisés ; ils n'améliorent pas les résultats sur nos questions, d'où le défaut `bm25`.
 En cas de panne de Voyage, le site repasse automatiquement en local.
 
