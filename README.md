@@ -107,7 +107,7 @@ et la fidélité des extraits aux PDF. Deux jeux : principal (47 questions) et c
 ## Corpus de test : 100 PDF fictifs
 
 `corpus/pdf/` contient 100 documents **fictifs** pour tester Labguard à plus grande échelle
-(ils ne sont pas chargés par le site, qui garde les 10 exemples de `docs/`) :
+(depuis le 16/12, ce sont eux que le site charge ; `docs/` garde les 10 d'origine pour `evaluation.py` sans `--corpus`) :
 
 - les 10 documents d'origine ;
 - 55 fiches analyses (`LG-ANA-001` à `055`), toutes sur le même modèle (tube, stabilité, délai d'ajout, refus…) ;

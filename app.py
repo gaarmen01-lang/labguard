@@ -26,7 +26,7 @@ import stockage
 from rag import Index, Passage, claude_disponible, lire_pdf, repondre
 
 RACINE = Path(__file__).parent
-EXEMPLES = RACINE / "docs"          # 10 documents fictifs livrés avec le code
+EXEMPLES = RACINE / "corpus" / "pdf"  # 100 documents fictifs livrés avec le code (corpus de test)
 TAILLE_MAX = 4 * 1024 * 1024        # Vercel refuse les requêtes de plus de 4,5 Mo
 DUREE_SESSION = 8 * 3600            # une connexion admin dure 8 heures
 VERIF_STOCKAGE = 300                # secondes entre deux vérifications du stockage

@@ -41,7 +41,7 @@ def fiche(num: int, a: tuple) -> dict:
         "titre": f"Fiche analyse : {nom}",
         "sections": [
             ("1. Identification de l'analyse", [f"Analyse : {nom}. Autres noms : {autres}. Secteur : {secteur}."]),
-            ("2. Tube et volume", [f"Tube : {tube}.", f"Volume minimum : {volume}."]),
+            ("2. Tube et volume", [f"Tube : {tube.rstrip('.')}.", f"Volume minimum : {volume}."]),
             ("3. Préparation du patient", [patient]),
             ("4. Transport et centrifugation", [transport]),
             ("5. Stabilité de l'échantillon", [
