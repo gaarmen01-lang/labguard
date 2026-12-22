@@ -274,7 +274,7 @@ class VoyageIncomplet(Exception):
 
 
 class VecteursVoyage:
-    """Vrais vecteurs sémantiques (embeddings) via l'API Voyage AI, si VOYAGE_API_KEY existe.
+    """Vrais vecteurs sémantiques (embeddings) via l'API Voyage AI, si Voyage est activé (voyage_disponible).
 
     Les vecteurs des passages sont gardés en cache (clé : modèle + empreinte du texte).
     Le cache peut être sauvegardé (exporter) puis rechargé (charger) au démarrage
@@ -361,6 +361,15 @@ def _cause(e: Exception) -> str:
     if code in (401, 403):
         return "clé Voyage refusée"
     return type(e).__name__
+
+
+def voyage_disponible() -> bool:
+    """Voyage AI n'est utilisé que s'il est activé explicitement (LABGUARD_VOYAGE=oui) ET qu'une clé
+    existe. Retiré le 22/12/2026 à la demande d'Armen : sur nos 154 questions de test, il classait
+    mieux (1re source 68 % contre 60 %) sans donner plus de bonnes réponses (85 % contre 84 %).
+    Désactivé, aucun texte n'est envoyé à Voyage / MongoDB, même si VOYAGE_API_KEY reste définie."""
+    return (os.environ.get("LABGUARD_VOYAGE", "").lower() in ("1", "oui", "true")
+            and bool(os.environ.get("VOYAGE_API_KEY")))
 
 
 def _modele_voyage() -> str:
@@ -467,10 +476,10 @@ class Index:
         self.idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
         self.avgdl = sum(len(d) for d in self.docs_termes) / max(n, 1)
         self.tf = [Counter(d) for d in self.docs_termes]
-        # Par défaut : hybride + reranking si de vrais vecteurs sémantiques sont disponibles
-        # (clé Voyage). Sans clé, BM25 seul : sur nos questions de test, les vecteurs
-        # locaux n'apportent rien de plus (voir evaluation.py --comparer).
-        defaut = "hybride+rerank" if os.environ.get("VOYAGE_API_KEY") else "bm25"
+        # Par défaut : hybride + reranking si Voyage est activé (voir voyage_disponible).
+        # Sinon BM25 seul : sur nos questions de test, les vecteurs locaux n'apportent
+        # rien de plus (voir evaluation.py --comparer).
+        defaut = "hybride+rerank" if voyage_disponible() else "bm25"
         self.mode = os.environ.get("LABGUARD_RECHERCHE", defaut)
         if self.mode not in MODES_RECHERCHE:
             self.mode = defaut
@@ -478,7 +487,7 @@ class Index:
         self.avertissement = ""
         self.progression_voyage: tuple[int, int] | None = None  # (passages faits, total)
         self.repli = ""  # dernière recherche faite sans Voyage malgré la clé (et pourquoi)
-        if os.environ.get("VOYAGE_API_KEY") and self.passages and self.mode != "bm25":
+        if voyage_disponible() and self.passages and self.mode != "bm25":
             try:
                 self.vecteurs = VecteursVoyage(textes)
                 self.progression_voyage = (len(set(textes)), len(set(textes)))
@@ -573,11 +582,11 @@ class Index:
     def reranker(self, question: str, candidats: list[int], fusion: dict[int, float]) -> list[int]:
         """Re-trie les candidats en lisant chaque passage en entier.
 
-        Avec VOYAGE_API_KEY : modèle de reranking Voyage (lit question + passage ensemble).
+        Si Voyage est activé : modèle de reranking Voyage (lit question + passage ensemble).
         Sinon : score local = part des mots importants de la question présents dans le
         passage + pertinence de sa meilleure phrase + (un peu) le classement hybride.
         """
-        if os.environ.get("VOYAGE_API_KEY") and candidats:
+        if voyage_disponible() and candidats:
             try:
                 data = _voyage("rerank", {
                     "query": question, "model": os.environ.get("LABGUARD_VOYAGE_RERANK", "rerank-3"),

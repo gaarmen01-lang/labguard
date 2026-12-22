@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 
 import stockage
 from rag import (MODES_RECHERCHE, Index, Passage, VecteursVoyage, attendre_limite_voyage,
-                 claude_disponible, lire_pdf, repondre)
+                 claude_disponible, lire_pdf, repondre, voyage_disponible)
 
 RACINE = Path(__file__).parent
 EXEMPLES = RACINE / "corpus" / "pdf"  # 100 documents fictifs livrés avec le code (corpus de test)
@@ -55,7 +55,7 @@ class Bibliotheque:
 
     # ---- cache des vecteurs Voyage (fichier _vecteurs.json à côté des documents) ----
     def _charger_vecteurs(self) -> None:
-        if not (os.environ.get("VOYAGE_API_KEY") and self.stock):
+        if not (voyage_disponible() and self.stock):
             return
         try:
             VecteursVoyage.charger(self.stock.lire(VECTEURS))
@@ -75,7 +75,7 @@ class Bibliotheque:
         """Relance le calcul des vecteurs Voyage manquants (il reprend là où il s'était arrêté)."""
         with self.verrou:
             p = self.index.progression_voyage
-            if os.environ.get("VOYAGE_API_KEY") and (p is None or p[0] < p[1]):
+            if voyage_disponible() and (p is None or p[0] < p[1]):
                 self.index = self._index(self.index.passages)
         return self.index
 
@@ -84,7 +84,7 @@ class Bibliotheque:
         return {"documents": len(self.exemples) + len(self.ajoutes), "sections": len(i.passages),
                 "mode": "Claude" if claude_disponible() else "hors ligne",
                 "recherche": f"{i.mode} · vecteurs : {i.vecteurs.nom}",
-                "voyage_cle": bool(os.environ.get("VOYAGE_API_KEY")),
+                "voyage": voyage_disponible(),
                 "voyage_vecteurs": list(i.progression_voyage) if i.progression_voyage else None,
                 "avertissement": i.avertissement}
 

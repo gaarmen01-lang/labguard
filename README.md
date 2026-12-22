@@ -91,12 +91,16 @@ numérotés (« 1. Objet », « 2. Tubes… »). Les PDF scannés (images) ne so
 
 | Mode | Ce qu'il fait |
 |---|---|
-| `bm25` | Mots exacts (BM25), avec synonymes du labo et correction des fautes (« potasium » → potassium, « coag » → coagulation). Défaut sans clé Voyage. |
+| `bm25` | Mots exacts (BM25), avec synonymes du labo et correction des fautes (« potasium » → potassium, « coag » → coagulation). Défaut. |
 | `hybride` | BM25 + recherche par vecteurs, fusionnés (Reciprocal Rank Fusion). |
-| `hybride+rerank` | Hybride, puis les 10 meilleurs passages sont re-triés en les lisant en entier. Défaut si `VOYAGE_API_KEY` existe. |
+| `hybride+rerank` | Hybride, puis les 10 meilleurs passages sont re-triés en les lisant en entier. Défaut si Voyage est activé. |
 
-Les vecteurs sont de vrais vecteurs sémantiques (Voyage AI, `voyage-4`) si `VOYAGE_API_KEY` est définie, et le
-reranking utilise alors `rerank-3`. La clé se crée dans MongoDB Atlas (AI Model APIs → Model API Keys) ;
+**Voyage AI est désactivé depuis le 22/12/2026** : sur les 154 questions de test, il classait mieux les sources
+(1re source 68 % contre 60 %) sans donner plus de bonnes réponses (85 % contre 84 %). Le code reste en place :
+pour le réactiver, définir `LABGUARD_VOYAGE=oui` en plus de `VOYAGE_API_KEY`. Sans `LABGUARD_VOYAGE`, aucun
+texte n'est envoyé à Voyage, même si la clé existe.
+
+Activé, Voyage fournit de vrais vecteurs sémantiques (`voyage-4`) et le reranking `rerank-3`. La clé se crée dans MongoDB Atlas (AI Model APIs → Model API Keys) ;
 le code essaie `ai.mongodb.com` puis `api.voyageai.com` (anciennes clés). `LABGUARD_VOYAGE_URL` force l'adresse.
 Les vecteurs des documents sont gardés dans le stockage (`_vecteurs.json`) : seuls les passages
 nouveaux sont recalculés. Si Voyage limite le débit (compte sans moyen de paiement), le calcul
